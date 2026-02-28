@@ -196,22 +196,14 @@ fn log_probe(label: &str, subcmd_str: &str, result: Result<(u32, u32)>) {
             );
             // Decode late binding capability bits
             if label == "LATE_BINDING" && subcmd_str == "GET_CAPABILITY" && err == PCODE_OK {
-                pr_info!(
-                    "    V1_FAN_SUPPORTED:      {}\n",
-                    if data & LB_V1_FAN_SUPPORTED != 0 { "yes" } else { "no" }
-                );
-                pr_info!(
-                    "    VR_PARAMS_SUPPORTED:   {}\n",
-                    if data & LB_VR_PARAMS_SUPPORTED != 0 { "yes" } else { "no" }
-                );
-                pr_info!(
-                    "    V1_FAN_PROVISIONED:    {}\n",
-                    if data & LB_V1_FAN_PROVISIONED != 0 { "yes" } else { "no" }
-                );
-                pr_info!(
-                    "    VR_PARAMS_PROVISIONED: {}\n",
-                    if data & LB_VR_PARAMS_PROVISIONED != 0 { "yes" } else { "no" }
-                );
+                let fan_sup = if data & LB_V1_FAN_SUPPORTED != 0 { "yes" } else { "no" };
+                let vr_sup = if data & LB_VR_PARAMS_SUPPORTED != 0 { "yes" } else { "no" };
+                let fan_prov = if data & LB_V1_FAN_PROVISIONED != 0 { "yes" } else { "no" };
+                let vr_prov = if data & LB_VR_PARAMS_PROVISIONED != 0 { "yes" } else { "no" };
+                pr_info!("    V1_FAN_SUPPORTED:      {}\n", fan_sup);
+                pr_info!("    VR_PARAMS_SUPPORTED:   {}\n", vr_sup);
+                pr_info!("    V1_FAN_PROVISIONED:    {}\n", fan_prov);
+                pr_info!("    VR_PARAMS_PROVISIONED: {}\n", vr_prov);
             }
         }
         Err(_) => {
