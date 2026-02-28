@@ -24,6 +24,7 @@ const PCODE_MAILBOX: usize = 0x13_8124;
 /// PCODE data register 0 — primary data in/out.
 const PCODE_DATA0: usize = 0x13_8128;
 /// PCODE data register 1 — secondary data.
+#[allow(dead_code)]
 const PCODE_DATA1: usize = 0x13_812C;
 
 /// Bit 31 of the mailbox register: set to issue command, cleared when done.
@@ -80,7 +81,7 @@ const PCI_CLASS_VGA: u32 = 0x03_0000;
 module! {
     type: XePcode,
     name: "xe_pcode",
-    author: "caniko",
+    authors: ["caniko"],
     description: "Intel Arc GPU PCODE probe (Phase 1: read-only discovery)",
     license: "GPL",
 }
@@ -95,8 +96,8 @@ module! {
 /// `base` must be a valid ioremap'd pointer and `offset` must be within
 /// the mapped region.
 unsafe fn mmio_read32(base: *mut core::ffi::c_void, offset: usize) -> u32 {
-    let ptr = base.byte_add(offset) as *const u32;
-    core::ptr::read_volatile(ptr)
+    let ptr = unsafe { base.byte_add(offset) as *const u32 };
+    unsafe { core::ptr::read_volatile(ptr) }
 }
 
 /// Write a 32-bit value to MMIO register at `base + offset`.
@@ -104,8 +105,8 @@ unsafe fn mmio_read32(base: *mut core::ffi::c_void, offset: usize) -> u32 {
 /// # Safety
 /// Same requirements as `mmio_read32`.
 unsafe fn mmio_write32(base: *mut core::ffi::c_void, offset: usize, val: u32) {
-    let ptr = base.byte_add(offset) as *mut u32;
-    core::ptr::write_volatile(ptr, val);
+    let ptr = unsafe { base.byte_add(offset) as *mut u32 };
+    unsafe { core::ptr::write_volatile(ptr, val) };
 }
 
 // ---------------------------------------------------------------------------
@@ -132,17 +133,17 @@ unsafe fn pcode_read(
     data: u32,
 ) -> Result<(u32, u32)> {
     // Write input data
-    mmio_write32(base, PCODE_DATA0, data);
+    unsafe { mmio_write32(base, PCODE_DATA0, data) };
 
     // Issue command
-    mmio_write32(base, PCODE_MAILBOX, cmd | PCODE_READY);
+    unsafe { mmio_write32(base, PCODE_MAILBOX, cmd | PCODE_READY) };
 
     // Poll for completion
     for _ in 0..PCODE_POLL_LIMIT {
-        let mbox = mmio_read32(base, PCODE_MAILBOX);
+        let mbox = unsafe { mmio_read32(base, PCODE_MAILBOX) };
         if mbox & PCODE_READY == 0 {
             let err_code = mbox & 0xFF;
-            let data0 = mmio_read32(base, PCODE_DATA0);
+            let data0 = unsafe { mmio_read32(base, PCODE_DATA0) };
             return Ok((err_code, data0));
         }
         core::hint::spin_loop();
@@ -179,7 +180,7 @@ unsafe fn probe_cmd(
     subcmd: u32,
 ) -> Result<(u32, u32)> {
     let encoded = cmd | (subcmd << 8);
-    pcode_read(base, encoded, 0)
+    unsafe { pcode_read(base, encoded, 0) }
 }
 
 /// Log a probe result.
@@ -187,7 +188,7 @@ fn log_probe(label: &str, subcmd_str: &str, result: Result<(u32, u32)>) {
     match result {
         Ok((err, data)) => {
             pr_info!(
-                "xe_pcode:   {}: {} (err={:#x}) data={:#010x}\n",
+                "  {}: {} (err={:#x}) data={:#010x}\n",
                 subcmd_str,
                 pcode_err_str(err),
                 err,
@@ -196,25 +197,25 @@ fn log_probe(label: &str, subcmd_str: &str, result: Result<(u32, u32)>) {
             // Decode late binding capability bits
             if label == "LATE_BINDING" && subcmd_str == "GET_CAPABILITY" && err == PCODE_OK {
                 pr_info!(
-                    "xe_pcode:     V1_FAN_SUPPORTED:      {}\n",
-                    data & LB_V1_FAN_SUPPORTED != 0
+                    "    V1_FAN_SUPPORTED:      {}\n",
+                    if data & LB_V1_FAN_SUPPORTED != 0 { "yes" } else { "no" }
                 );
                 pr_info!(
-                    "xe_pcode:     VR_PARAMS_SUPPORTED:   {}\n",
-                    data & LB_VR_PARAMS_SUPPORTED != 0
+                    "    VR_PARAMS_SUPPORTED:   {}\n",
+                    if data & LB_VR_PARAMS_SUPPORTED != 0 { "yes" } else { "no" }
                 );
                 pr_info!(
-                    "xe_pcode:     V1_FAN_PROVISIONED:    {}\n",
-                    data & LB_V1_FAN_PROVISIONED != 0
+                    "    V1_FAN_PROVISIONED:    {}\n",
+                    if data & LB_V1_FAN_PROVISIONED != 0 { "yes" } else { "no" }
                 );
                 pr_info!(
-                    "xe_pcode:     VR_PARAMS_PROVISIONED: {}\n",
-                    data & LB_VR_PARAMS_PROVISIONED != 0
+                    "    VR_PARAMS_PROVISIONED: {}\n",
+                    if data & LB_VR_PARAMS_PROVISIONED != 0 { "yes" } else { "no" }
                 );
             }
         }
         Err(_) => {
-            pr_info!("xe_pcode:   {}: POLL_TIMEOUT\n", subcmd_str);
+            pr_info!("  {}: POLL_TIMEOUT\n", subcmd_str);
         }
     }
 }
@@ -224,10 +225,10 @@ fn log_probe(label: &str, subcmd_str: &str, result: Result<(u32, u32)>) {
 /// # Safety
 /// `base` must be a valid ioremap'd pointer covering PCODE registers.
 unsafe fn probe_pcode(base: *mut core::ffi::c_void) {
-    pr_info!("xe_pcode: === PCODE mailbox probe begin ===\n");
+    pr_info!("=== PCODE mailbox probe begin ===\n");
 
     // --- Fan speed control (0x7D) ---
-    pr_info!("xe_pcode: --- FAN_SPEED_CONTROL (0x7D) ---\n");
+    pr_info!("--- FAN_SPEED_CONTROL (0x7D) ---\n");
     for subcmd in 0x0..=0xF_u32 {
         let label = match subcmd {
             0x4 => "READ_NUM_FANS",
@@ -235,7 +236,6 @@ unsafe fn probe_pcode(base: *mut core::ffi::c_void) {
             _ => "",
         };
         let subcmd_str = if label.is_empty() {
-            // Format as hex subcmd
             match subcmd {
                 0x0 => "subcmd 0x0",
                 0x1 => "subcmd 0x1",
@@ -256,59 +256,59 @@ unsafe fn probe_pcode(base: *mut core::ffi::c_void) {
         } else {
             label
         };
-        log_probe("FAN_SPEED", subcmd_str, probe_cmd(base, CMD_FAN_SPEED, subcmd));
+        log_probe("FAN_SPEED", subcmd_str, unsafe { probe_cmd(base, CMD_FAN_SPEED, subcmd) });
     }
 
     // --- Late binding (0x5C) ---
-    pr_info!("xe_pcode: --- PCODE_LATE_BINDING (0x5C) ---\n");
+    pr_info!("--- PCODE_LATE_BINDING (0x5C) ---\n");
     log_probe(
         "LATE_BINDING",
         "GET_CAPABILITY",
-        probe_cmd(base, CMD_LATE_BINDING, 0x0),
+        unsafe { probe_cmd(base, CMD_LATE_BINDING, 0x0) },
     );
     log_probe(
         "LATE_BINDING",
         "FAN_TABLE",
-        probe_cmd(base, CMD_LATE_BINDING, 0x1),
+        unsafe { probe_cmd(base, CMD_LATE_BINDING, 0x1) },
     );
     log_probe(
         "LATE_BINDING",
         "VR_CONFIG",
-        probe_cmd(base, CMD_LATE_BINDING, 0x2),
+        unsafe { probe_cmd(base, CMD_LATE_BINDING, 0x2) },
     );
 
     // --- Read min frequency table (0x9) ---
-    pr_info!("xe_pcode: --- PCODE_READ_MIN_FREQ (0x09) ---\n");
-    log_probe("MIN_FREQ", "READ", pcode_read(base, CMD_READ_MIN_FREQ, 0));
+    pr_info!("--- PCODE_READ_MIN_FREQ (0x09) ---\n");
+    log_probe("MIN_FREQ", "READ", unsafe { pcode_read(base, CMD_READ_MIN_FREQ, 0) });
 
     // --- Frequency config (0x6E) ---
-    pr_info!("xe_pcode: --- PCODE_FREQUENCY_CONFIG (0x6E) ---\n");
+    pr_info!("--- PCODE_FREQUENCY_CONFIG (0x6E) ---\n");
     log_probe(
         "FREQ_CONFIG",
         "FUSED_P0",
-        probe_cmd(base, CMD_FREQ_CONFIG, 0x0),
+        unsafe { probe_cmd(base, CMD_FREQ_CONFIG, 0x0) },
     );
     log_probe(
         "FREQ_CONFIG",
         "FUSED_PN",
-        probe_cmd(base, CMD_FREQ_CONFIG, 0x1),
+        unsafe { probe_cmd(base, CMD_FREQ_CONFIG, 0x1) },
     );
 
     // --- Thermal info (0x25) ---
-    pr_info!("xe_pcode: --- PCODE_THERMAL_INFO (0x25) ---\n");
+    pr_info!("--- PCODE_THERMAL_INFO (0x25) ---\n");
     log_probe(
         "THERMAL",
         "LIMITS",
-        probe_cmd(base, CMD_THERMAL_INFO, 0x0),
+        unsafe { probe_cmd(base, CMD_THERMAL_INFO, 0x0) },
     );
     log_probe(
         "THERMAL",
         "CONFIG",
-        probe_cmd(base, CMD_THERMAL_INFO, 0x1),
+        unsafe { probe_cmd(base, CMD_THERMAL_INFO, 0x1) },
     );
-    log_probe("THERMAL", "DATA", probe_cmd(base, CMD_THERMAL_INFO, 0x2));
+    log_probe("THERMAL", "DATA", unsafe { probe_cmd(base, CMD_THERMAL_INFO, 0x2) });
 
-    pr_info!("xe_pcode: === PCODE mailbox probe end ===\n");
+    pr_info!("=== PCODE mailbox probe end ===\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -327,7 +327,7 @@ unsafe impl Sync for XePcode {}
 
 impl kernel::Module for XePcode {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        pr_info!("xe_pcode: loading — Phase 1 PCODE discovery\n");
+        pr_info!("loading — Phase 1 PCODE discovery\n");
 
         // Find an Intel VGA device via PCI class iteration.
         // SAFETY: pci_get_class is safe to call with a null `from` pointer
@@ -340,7 +340,7 @@ impl kernel::Module for XePcode {
 
         while !dev.is_null() {
             let vendor = unsafe { (*dev).vendor };
-            if vendor == PCI_VENDOR_INTEL as u32 {
+            if vendor == PCI_VENDOR_INTEL {
                 found_dev = dev;
                 break;
             }
@@ -349,13 +349,13 @@ impl kernel::Module for XePcode {
         }
 
         if found_dev.is_null() {
-            pr_err!("xe_pcode: no Intel VGA device found\n");
+            pr_err!("no Intel VGA device found\n");
             return Err(ENODEV);
         }
 
         let device_id = unsafe { (*found_dev).device };
         pr_info!(
-            "xe_pcode: Intel GPU found — vendor:{:#06x} device:{:#06x}\n",
+            "Intel GPU found — vendor:{:#06x} device:{:#06x}\n",
             PCI_VENDOR_INTEL,
             device_id
         );
@@ -366,14 +366,14 @@ impl kernel::Module for XePcode {
         let bar0_len = (bar0_end - bar0_start + 1) as usize;
 
         pr_info!(
-            "xe_pcode: BAR0 phys={:#x} len={:#x}\n",
+            "BAR0 phys={:#x} len={:#x}\n",
             bar0_start,
             bar0_len
         );
 
         if bar0_len < MMIO_MAP_SIZE {
             pr_err!(
-                "xe_pcode: BAR0 too small ({:#x} < {:#x})\n",
+                "BAR0 too small ({:#x} < {:#x})\n",
                 bar0_len,
                 MMIO_MAP_SIZE
             );
@@ -389,14 +389,14 @@ impl kernel::Module for XePcode {
         // Map the PCODE register region.
         // SAFETY: bar0_start is a valid physical address from PCI config space,
         // and MMIO_MAP_SIZE is within the BAR0 region.
-        let mmio_base = unsafe { bindings::ioremap(bar0_start, MMIO_MAP_SIZE as u64) };
+        let mmio_base = unsafe { bindings::ioremap(bar0_start, MMIO_MAP_SIZE) };
 
         if mmio_base.is_null() {
-            pr_err!("xe_pcode: ioremap failed\n");
+            pr_err!("ioremap failed\n");
             return Err(ENOMEM);
         }
 
-        pr_info!("xe_pcode: MMIO mapped at {:p}\n", mmio_base);
+        pr_info!("MMIO mapped at {:p}\n", mmio_base);
 
         // Run the PCODE probe sequence.
         // SAFETY: mmio_base is a valid ioremap'd pointer covering PCODE registers.
@@ -412,6 +412,6 @@ impl Drop for XePcode {
             // SAFETY: mmio_base was allocated by ioremap in init.
             unsafe { bindings::iounmap(self.mmio_base) };
         }
-        pr_info!("xe_pcode: unloaded\n");
+        pr_info!("unloaded\n");
     }
 }
