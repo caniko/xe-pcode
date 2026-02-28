@@ -1,0 +1,58 @@
+Windows KMD Reverse Engineering — Complete Findings
+Here's the full picture from disassembling igdkmdn64.sys:
+
+Confirmed Register Map (Fan Block)
+Each fan block is 0x30 bytes. Fan 1 starts at 0x138140, Fan 2 at 0x138170:
+
+Offset	Fan 1 Addr	KMD Usage	Purpose
++0x00	0x138140	READ, shr 1	Pulse counter (2 pulses/rev → RPM)
++0x04	0x138144	READ, test bit 0	Fan present/enabled status
++0x08	0x138148	Not referenced in code	Firmware-internal (our Phase 3: 0xFF)
++0x0C	0x13814C	Not referenced in code	Firmware-internal (our Phase 3: 0x300C)
++0x18	0x138158	WRITE 0x80008000	Config register (bits 31+15 set)
++0x20	0x138160	READ bit 4, WRITE 0x10	Interrupt/status acknowledge
+The 7 "references" to 0x138148 were all in .rdata — false positives (data constants that happen to match). The KMD never touches 0x138148 or 0x13814C in code. Those values (0xFF, 0x300C) are set by the GPU's internal firmware.
+
+PCODE Mailbox Protocol — Confirmed
+The KMD encodes PCODE commands exactly as expected:
+
+
+command = 0x80000000 | (param2 << 16) | (param1 << 8) | cmd
+Write DATA0 → 0x138128
+Write DATA1 → 0x13812C
+Write command → 0x138124
+Poll until READY bit clears
+Read DATA0/DATA1 response
+This matches our Phase 3 implementation perfectly — our PCODE probing was correct, 0x7D just genuinely returns nothing on DG2.
+
+SOFTCONFIG_FANTABLE — Platform Gated, NOT DG2
+The fan table handler at 0x140412e00 checks platform IDs before doing anything:
+
+
+Only allows: 0x4FA, 0x55A, 0x564
+These are Battlemage (BMG) platform IDs. DG2/Alchemist is completely excluded. The function bails out immediately on DG2 — no fan curve programming is attempted.
+
+Fan Init Function (0x140421a30)
+On init, the KMD:
+
+Checks capability bits (0x1000000 for fan 0, 0x2000000 for fan 1)
+Writes to 0x138158 (config: 0x80008000)
+Writes to 0x138160 (interrupt ack: 0x10)
+Touches several unrelated registers (0x1984, 0x9424, 0xC068, 0xC064, 0xA178, 0xB00)
+But there is no duty cycle write — no register where the KMD sets fan speed percentage.
+
+Conclusion
+DG2 fan speed is controlled entirely by the GPU's internal embedded controller (EC). The software stack (both Linux and Windows) can only:
+
+Read pulse counters (fan RPM)
+Read fan present/enabled status
+Write init config and interrupt acknowledgment
+The fan curve lives in the GPU firmware itself. On BMG (next-gen), Intel added SOFTCONFIG_FANTABLE for software-defined fan curves, but DG2 never got this capability.
+
+What We Can Still Build
+Given these findings, here are the viable directions:
+
+hwmon monitoring driver — Expose fan RPM, GPU/VRAM temp, voltage via standard Linux hwmon interface (i915 already does fan1, but we could add fan2 + more detail)
+Probe THERMAL_INFO 0x4-0xF with non-zero DATA0 — Subcmds 0x4+ returned ILLEGAL_DATA, which means they're implemented but want specific input. Worth experimenting.
+Phase 3 registers we discovered — We could try writing to 0x138158 and 0x138160 like the KMD does during init, to see if it affects behavior
+Target BMG for future work — The fan curve API exists in the KMD for Battlemage; if you get BMG hardware, full fan control is achievable
