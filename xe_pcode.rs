@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Intel Arc discrete GPU fan control — Phase 6a.1: GuC SLPC diagnostic sweep.
+//! Intel Arc discrete GPU fan control — Phase 6b: PCODE verification after kernel patch.
 //!
-//! Phase 6a sent SLPC_REQUEST event_id=7 (FAN_SERVICE) via MMIO scratch.
-//! GuC responded with FAILURE error=0x30 (48).
-//!
-//! This diagnostic sweep tests:
-//!   1. All SLPC event IDs (0-15) to find which ones GuC accepts via MMIO
-//!   2. A known-good SLPC action (PARAMETER_SET, event 6) to determine if
-//!      the MMIO scratch path rejects ALL SLPC requests or just event 7
-//!   3. Various data encodings for event 7
+//! The i915 kernel is patched to send HOST2GUC_SLPC_REQUEST(FAN_SERVICE)
+//! during SLPC init.  This module verifies PCODE 0x7D has woken up,
+//! probes all fan sub-commands, and tests duty cycle writes.
 //!
 //! This module does NOT bind the PCI device — it ioremaps BAR0 directly.
 
@@ -54,10 +49,6 @@ const FSC_READ_TABLE_SIZE: u32 = 0x05;
 const FSC_READ_FAN_SPEED: u32 = 0x07;
 const FSC_RESET_AUTO: u32 = 0xFF;
 
-// Additional PCODE commands discovered from KMD
-const CMD_SLPC_FAN_CAP: u32 = 0x5C;
-const CMD_SLPC_FAN_AUTO: u32 = 0x5F;
-
 // ---------------------------------------------------------------------------
 // Fan MMIO registers
 // ---------------------------------------------------------------------------
@@ -70,64 +61,13 @@ const FAN_OFF_STATUS: usize = 0x04;
 const FAN_OFF_CONFIG: usize = 0x18;
 
 // ---------------------------------------------------------------------------
-// GuC MMIO scratch registers (Gen11+)
-// ---------------------------------------------------------------------------
-
-/// GEN11_SOFT_SCRATCH(n) = 0x190240 + n*4, for n = 0..14
-const GUC_SOFT_SCRATCH_BASE: usize = 0x19_0240;
-
-/// GEN11_GUC_HOST_INTERRUPT — doorbell for render GT
-const GUC_HOST_INTERRUPT: usize = 0x19_01F0;
-
-/// Value to write to doorbell
-const GUC_SEND_TRIGGER: u32 = 1;
-
-/// HXG response: bit 31 = 1 means origin = GuC
-const HXG_ORIGIN_GUC: u32 = 1 << 31;
-
-/// HXG response type mask: bits [30:28]
-const HXG_TYPE_MASK: u32 = 0x7 << 28;
-/// Success: type = 0
-const HXG_TYPE_SUCCESS: u32 = 0 << 28;
-/// Failure: type = 6
-#[allow(dead_code)]
-const HXG_TYPE_FAILURE: u32 = 6 << 28;
-
-/// GuC action: HOST2GUC_PC_SLPC_REQUEST
-const GUC_ACTION_SLPC_REQUEST: u32 = 0x3003;
-
-/// SLPC FAN_SERVICE event: event_id=7, argc=2
-const SLPC_FAN_SERVICE_EVENT: u32 = (7 << 8) | 2;
-
-/// Fan service enable: bit31=enable, bits[1:0]=service_level=2
-const FAN_SERVICE_ENABLE: u32 = 0x8000_0002;
-
-// ---------------------------------------------------------------------------
-// Forcewake registers (DG2 / Xe_HPG)
-// ---------------------------------------------------------------------------
-
-/// GT forcewake request (masked write: upper 16 = mask, lower 16 = value)
-const FORCEWAKE_GT: usize = 0xA188;
-/// GT forcewake acknowledge — poll bit 0
-const FORCEWAKE_ACK_GT: usize = 0x13_0044;
-
-/// Masked-bit enable: sets bit 0 with mask
-const MASKED_BIT_ENABLE: u32 = 0x0001_0001;
-/// Masked-bit disable: clears bit 0 with mask
-const MASKED_BIT_DISABLE: u32 = 0x0001_0000;
-
-const FW_POLL_LIMIT: u32 = 5_000;
-
-// ---------------------------------------------------------------------------
 // Thermal / voltage
 // ---------------------------------------------------------------------------
 
 const GT_PERF_STATUS: usize = 0x13_81B4;
 const PKG_TEMP_DG2: usize = 0x14_5978;
 const VRAM_TEMP: usize = 0x13_82C0;
-
-/// Extended MMIO map size to cover GuC scratch registers at 0x190xxx
-const MMIO_MAP_SIZE: usize = 0x20_0000;
+const MMIO_MAP_SIZE: usize = 0x14_6000;
 
 // ---------------------------------------------------------------------------
 // PCI
@@ -144,74 +84,22 @@ module! {
     type: XePcode,
     name: "xe_pcode",
     authors: ["caniko"],
-    description: "Intel Arc GPU fan control (Phase 6a.1 — GuC SLPC diagnostic sweep)",
+    description: "Intel Arc GPU fan control (Phase 6b — PCODE verify after i915 patch)",
     license: "GPL",
 }
 
 // ---------------------------------------------------------------------------
-// MMIO helpers — using kernel writel/readl for proper barriers
+// MMIO helpers
 // ---------------------------------------------------------------------------
 
-/// Read 32-bit MMIO register using kernel `readl` (includes rmb).
-///
-/// # Safety
-/// `base` must be a valid ioremap'd pointer, `offset` within mapped region.
 unsafe fn mmio_read32(base: *mut core::ffi::c_void, offset: usize) -> u32 {
     let ptr = unsafe { base.byte_add(offset) };
     unsafe { bindings::readl(ptr) }
 }
 
-/// Write 32-bit MMIO register using kernel `writel` (includes wmb).
-///
-/// # Safety
-/// Same as `mmio_read32`.
 unsafe fn mmio_write32(base: *mut core::ffi::c_void, offset: usize, val: u32) {
     let ptr = unsafe { base.byte_add(offset) };
     unsafe { bindings::writel(val, ptr) };
-}
-
-// ---------------------------------------------------------------------------
-// Forcewake helpers (GT domain only — needed for GuC scratch registers)
-// ---------------------------------------------------------------------------
-
-/// Acquire GT forcewake.  Returns true if ack received.
-///
-/// # Safety
-/// `base` must be a valid ioremap'd pointer.
-unsafe fn fw_gt_get(base: *mut core::ffi::c_void) -> bool {
-    // Wait for any prior release
-    for _ in 0..FW_POLL_LIMIT {
-        let ack = unsafe { mmio_read32(base, FORCEWAKE_ACK_GT) };
-        if ack & 1 == 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-
-    // Request
-    unsafe { mmio_write32(base, FORCEWAKE_GT, MASKED_BIT_ENABLE) };
-
-    // Poll for ack
-    for i in 0..FW_POLL_LIMIT {
-        let ack = unsafe { mmio_read32(base, FORCEWAKE_ACK_GT) };
-        if ack & 1 != 0 {
-            pr_info!("  FW_GT acquired (polls={})\n", i);
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-
-    pr_info!("  FW_GT TIMEOUT (not acquired)\n");
-    false
-}
-
-/// Release GT forcewake.
-///
-/// # Safety
-/// `base` must be a valid ioremap'd pointer.
-unsafe fn fw_gt_put(base: *mut core::ffi::c_void) {
-    unsafe { mmio_write32(base, FORCEWAKE_GT, MASKED_BIT_DISABLE) };
-    pr_info!("  FW_GT released\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -261,75 +149,9 @@ fn pcode_err_str(code: u32) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// GuC MMIO scratch send
+// Probes
 // ---------------------------------------------------------------------------
 
-/// Send a GuC message via the MMIO scratch register path.
-///
-/// This writes the HXG-formatted message to GEN11_SOFT_SCRATCH[0..N],
-/// rings the doorbell (GEN11_GUC_HOST_INTERRUPT), and polls for a response.
-///
-/// GT forcewake MUST be held (0x190xxx is in the GT forcewake domain).
-///
-/// # Safety
-/// `base` must be a valid ioremap'd pointer covering at least 0x200000 bytes.
-unsafe fn guc_send_mmio(
-    base: *mut core::ffi::c_void,
-    action: &[u32],
-) -> Result<u32> {
-    if action.is_empty() || action.len() > 15 {
-        return Err(EINVAL);
-    }
-
-    // Construct HXG request header from action[0]:
-    //   bit  31     = ORIGIN = 0 (HOST)
-    //   bits [30:28] = TYPE = 0 (REQUEST)
-    //   bits [27:16] = DATA0 = 0 (MBZ for SLPC)
-    //   bits [15:0]  = ACTION = action[0]
-    let hxg_header: u32 = action[0] & 0xFFFF; // origin=0, type=0, data0=0
-
-    // Write HXG header to SCRATCH(0)
-    unsafe { mmio_write32(base, GUC_SOFT_SCRATCH_BASE, hxg_header) };
-
-    // Write remaining action words to SCRATCH(1..N)
-    for i in 1..action.len() {
-        unsafe {
-            mmio_write32(base, GUC_SOFT_SCRATCH_BASE + i * 4, action[i]);
-        }
-    }
-
-    // Ring the doorbell
-    unsafe { mmio_write32(base, GUC_HOST_INTERRUPT, GUC_SEND_TRIGGER) };
-
-    // Poll SCRATCH(0) for response — bit 31 flips to 1 (GUC origin)
-    for i in 0..50_000u32 {
-        let resp = unsafe { mmio_read32(base, GUC_SOFT_SCRATCH_BASE) };
-        if resp & HXG_ORIGIN_GUC != 0 {
-            let resp_type = resp & HXG_TYPE_MASK;
-            if resp_type == HXG_TYPE_SUCCESS {
-                pr_info!("  GuC response: SUCCESS (resp={:#010x}, polls={})\n", resp, i);
-            } else {
-                pr_info!(
-                    "  GuC response: type={:#x} resp={:#010x} (polls={})\n",
-                    resp_type >> 28, resp, i
-                );
-            }
-            return Ok(resp);
-        }
-        core::hint::spin_loop();
-    }
-
-    // Timeout — log the current scratch state for debugging
-    let s0 = unsafe { mmio_read32(base, GUC_SOFT_SCRATCH_BASE) };
-    pr_info!("  GuC MMIO TIMEOUT — SCRATCH(0)={:#010x}\n", s0);
-    Err(ETIMEDOUT)
-}
-
-// ---------------------------------------------------------------------------
-// Phase 6a probes
-// ---------------------------------------------------------------------------
-
-/// Read fan RPM using ktime-based pulse delta.
 unsafe fn read_fan_rpm(base: *mut core::ffi::c_void) {
     pr_info!("--- Fan RPM ---\n");
 
@@ -362,7 +184,6 @@ unsafe fn read_fan_rpm(base: *mut core::ffi::c_void) {
     }
 }
 
-/// Read thermals.
 unsafe fn read_thermals(base: *mut core::ffi::c_void) {
     let pkg_dg2 = unsafe { mmio_read32(base, PKG_TEMP_DG2) };
     let vram = unsafe { mmio_read32(base, VRAM_TEMP) };
@@ -374,77 +195,6 @@ unsafe fn read_thermals(base: *mut core::ffi::c_void) {
     );
 }
 
-/// Probe PCODE 0x7D sub-commands.
-unsafe fn probe_pcode_fan(base: *mut core::ffi::c_void, label: &str) {
-    pr_info!("--- PCODE 0x7D {} ---\n", label);
-
-    let probes: [(u32, u32, u32, u32, &str); 10] = [
-        // (subcmd, param2, data0, data1, description)
-        (FSC_READ_FAN_COUNT, 0, 0, 0, "fan_count p2=0"),
-        (FSC_READ_FAN_COUNT, 1, 0, 0, "fan_count p2=1"),
-        (FSC_READ_CONFIG, 0, 0, 0, "config p2=0"),
-        (FSC_READ_CONFIG, 1, 0, 0, "config p2=1"),
-        (FSC_READ_TABLE_SIZE, 0, 0, 0, "table_size p2=0"),
-        (FSC_READ_FAN_SPEED, 0, 0, 0, "fan_speed p2=0"),
-        (FSC_READ_FAN_SPEED, 1, 0, 0, "fan_speed p2=1"),
-        (FSC_READ_FAN_SPEED, 0, 1, 0, "fan_speed p2=0 d0=1"),
-        (FSC_READ_FAN_SPEED, 1, 1, 0, "fan_speed p2=1 d0=1"),
-        (FSC_RESET_AUTO, 0, 0, 0, "reset_auto"),
-    ];
-
-    for &(subcmd, param2, d0_in, d1_in, desc) in probes.iter() {
-        let cmd = mbox_cmd(CMD_FAN_SPEED, subcmd, param2);
-        match unsafe { pcode_cmd(base, cmd, d0_in, d1_in) } {
-            Ok((err, d0, d1)) => {
-                pr_info!(
-                    "  {}: {} d0={:#010x} d1={:#010x}\n",
-                    desc,
-                    pcode_err_str(err),
-                    d0,
-                    d1
-                );
-            }
-            Err(_) => pr_info!("  {}: TIMEOUT\n", desc),
-        }
-    }
-}
-
-/// Probe additional PCODE commands (0x5C, 0x5F).
-unsafe fn probe_pcode_slpc(base: *mut core::ffi::c_void, label: &str) {
-    pr_info!("--- PCODE 0x5C/0x5F {} ---\n", label);
-
-    // 0x5C sub=1: read SLPC fan capability (param1)
-    let cmd_5c_1 = mbox_cmd(CMD_SLPC_FAN_CAP, 1, 0);
-    match unsafe { pcode_cmd(base, cmd_5c_1, 0, 0) } {
-        Ok((err, d0, d1)) => {
-            pr_info!("  0x5C sub=1 (cap1): {} d0={:#010x} d1={:#010x}\n",
-                pcode_err_str(err), d0, d1);
-        }
-        Err(_) => pr_info!("  0x5C sub=1: TIMEOUT\n"),
-    }
-
-    // 0x5C sub=2: read SLPC fan capability (param2)
-    let cmd_5c_2 = mbox_cmd(CMD_SLPC_FAN_CAP, 2, 0);
-    match unsafe { pcode_cmd(base, cmd_5c_2, 0, 0) } {
-        Ok((err, d0, d1)) => {
-            pr_info!("  0x5C sub=2 (cap2): {} d0={:#010x} d1={:#010x}\n",
-                pcode_err_str(err), d0, d1);
-        }
-        Err(_) => pr_info!("  0x5C sub=2: TIMEOUT\n"),
-    }
-
-    // 0x5F sub=2: enable fan auto mode
-    let cmd_5f_2 = mbox_cmd(CMD_SLPC_FAN_AUTO, 2, 0);
-    match unsafe { pcode_cmd(base, cmd_5f_2, 0, 0) } {
-        Ok((err, d0, d1)) => {
-            pr_info!("  0x5F sub=2 (auto): {} d0={:#010x} d1={:#010x}\n",
-                pcode_err_str(err), d0, d1);
-        }
-        Err(_) => pr_info!("  0x5F sub=2: TIMEOUT\n"),
-    }
-}
-
-/// Dump fan block registers.
 unsafe fn dump_fan_regs(base: *mut core::ffi::c_void, block_base: usize, name: &str) {
     let pulse = unsafe { mmio_read32(base, block_base + FAN_OFF_PULSE) };
     let status = unsafe { mmio_read32(base, block_base + FAN_OFF_STATUS) };
@@ -473,195 +223,148 @@ unsafe fn dump_fan_regs(base: *mut core::ffi::c_void, block_base: usize, name: &
     );
 }
 
-/// Dump GuC scratch registers for debugging.
-unsafe fn dump_guc_scratch(base: *mut core::ffi::c_void) {
-    pr_info!("--- GuC SOFT_SCRATCH state ---\n");
-    for i in 0..8_usize {
-        let val = unsafe { mmio_read32(base, GUC_SOFT_SCRATCH_BASE + i * 4) };
-        pr_info!("  SCRATCH({}): {:#010x}\n", i, val);
-    }
-}
-
-/// Send a GuC SLPC request and return the response error code (or 0xFFFF for timeout).
-unsafe fn try_slpc_event(
-    base: *mut core::ffi::c_void,
-    event_id: u32,
-    argc: u32,
-    data0: u32,
-    data1: u32,
-) -> u32 {
-    let slpc_event = (event_id << 8) | argc;
-    let mut action: [u32; 4] = [GUC_ACTION_SLPC_REQUEST, slpc_event, data0, data1];
-
-    // Clear scratch registers first to avoid stale data confusion
-    for i in 0..8_usize {
-        unsafe { mmio_write32(base, GUC_SOFT_SCRATCH_BASE + i * 4, 0) };
-    }
-
-    let _ = action; // suppress warning
-    match unsafe { guc_send_mmio(base, &action) } {
-        Ok(resp) => {
-            let resp_type = (resp >> 28) & 0x7;
-            let error = resp & 0xFFFF;
-            if resp_type == 0 {
-                0 // SUCCESS
-            } else {
-                error
-            }
-        }
-        Err(_) => 0xFFFF, // TIMEOUT
-    }
-}
-
-/// Main Phase 6a.1 diagnostic experiment.
-unsafe fn run_phase6a(base: *mut core::ffi::c_void) {
-    pr_info!("=== Phase 6a.1: GuC SLPC diagnostic sweep ===\n");
+/// Main Phase 6b experiment: verify PCODE 0x7D after i915 FAN_SERVICE patch.
+unsafe fn run_phase6b(base: *mut core::ffi::c_void) {
+    pr_info!("=== Phase 6b: PCODE verify after i915 FAN_SERVICE patch ===\n");
 
     unsafe { read_thermals(base) };
 
     // =====================================================================
-    // Step 1: Baseline PCODE check
+    // Step 1: Fan register dump (look for changes from FAN_SERVICE init)
     // =====================================================================
 
-    pr_info!("--- Baseline PCODE 0x7D ---\n");
-    let cmd = mbox_cmd(CMD_FAN_SPEED, FSC_READ_FAN_COUNT, 0);
-    match unsafe { pcode_cmd(base, cmd, 0, 0) } {
-        Ok((err, d0, _)) => pr_info!("  fan_count: {} d0={:#x}\n", pcode_err_str(err), d0),
-        Err(_) => pr_info!("  fan_count: TIMEOUT\n"),
-    }
+    pr_info!("--- Fan registers ---\n");
+    unsafe { dump_fan_regs(base, FAN_1_BASE, "Fan1") };
+    unsafe { dump_fan_regs(base, FAN_2_BASE, "Fan2") };
 
     // =====================================================================
-    // Step 2: Acquire GT forcewake
-    // =====================================================================
-
-    pr_info!("--- Acquiring GT forcewake ---\n");
-    let fw_ok = unsafe { fw_gt_get(base) };
-    if !fw_ok {
-        pr_err!("Failed to acquire GT forcewake\n");
-        return;
-    }
-
-    unsafe { dump_guc_scratch(base) };
-
-    // =====================================================================
-    // Step 3: SLPC event ID sweep (0-15)
+    // Step 2: Comprehensive PCODE 0x7D probe
     //
-    // Test each event ID with argc=0 (no data) to see which ones the
-    // GuC accepts.  Error 0x30 from Phase 6a suggests the GuC rejected
-    // event 7.  We want to know if:
-    //   a) ALL SLPC events fail via MMIO → transport limitation
-    //   b) Only event 7 fails → wrong event ID or unsupported
-    //   c) Some events succeed → we learn what works
+    // If FAN_SERVICE worked, these should now return REAL data instead
+    // of all-zeros.
     // =====================================================================
 
-    pr_info!("--- SLPC event sweep (event_id 0-15, argc=0, no data) ---\n");
-    for event_id in 0..16u32 {
-        let err = unsafe { try_slpc_event(base, event_id, 0, 0, 0) };
-        let tag = match err {
-            0 => "SUCCESS",
-            0xFFFF => "TIMEOUT",
-            _ => "FAILURE",
-        };
-        pr_info!("  event={:2}: {} (err={:#06x})\n", event_id, tag, err);
-    }
+    pr_info!("--- PCODE 0x7D comprehensive probe ---\n");
 
-    // =====================================================================
-    // Step 4: Test known-good SLPC: PARAMETER_SET (event 6)
-    //
-    // The kernel uses this: intel_guc_slpc_set_param() sends event=6
-    // with param_id and value.  Try a benign read-style operation:
-    //   SLPC_PARAM_TASK_DEFAULT_FREQ_MHZ = 0, value = 0 (query)
-    // =====================================================================
-
-    pr_info!("--- SLPC PARAMETER_SET test (event=6, argc=2) ---\n");
-    let err = unsafe { try_slpc_event(base, 6, 2, 0, 0) };
-    pr_info!("  PARAMETER_SET(0, 0): err={:#06x}\n", err);
-
-    // Also try PARAMETER_UNSET (event 7) which is the upstream name
-    pr_info!("--- SLPC PARAMETER_UNSET test (event=7, argc=1) ---\n");
-    let err = unsafe { try_slpc_event(base, 7, 1, 0, 0) };
-    pr_info!("  PARAMETER_UNSET(0): err={:#06x}\n", err);
-
-    // =====================================================================
-    // Step 5: Retry FAN_SERVICE with variations
-    //
-    // Try different argc, data, and encoding.
-    // =====================================================================
-
-    pr_info!("--- FAN_SERVICE variations (event=7) ---\n");
-
-    let variations: [(u32, u32, u32, &str); 6] = [
-        (2, 0x80000002, 0, "argc=2 d0=0x80000002 (original)"),
-        (1, 0x80000002, 0, "argc=1 d0=0x80000002"),
-        (2, 0x00000002, 0, "argc=2 d0=0x02 (no enable bit)"),
-        (2, 0x80000001, 0, "argc=2 d0=0x80000001 (level=1)"),
-        (2, 0x80000000, 0, "argc=2 d0=0x80000000 (level=0)"),
-        (0, 0, 0, "argc=0 (no data)"),
+    let probes: [(u32, u32, u32, u32, &str); 14] = [
+        (FSC_READ_FAN_COUNT, 0, 0, 0, "fan_count p2=0"),
+        (FSC_READ_FAN_COUNT, 1, 0, 0, "fan_count p2=1"),
+        (FSC_READ_CONFIG, 0, 0, 0, "config p2=0"),
+        (FSC_READ_CONFIG, 1, 0, 0, "config p2=1"),
+        (FSC_READ_TABLE_SIZE, 0, 0, 0, "table_size p2=0"),
+        (FSC_READ_TABLE_SIZE, 1, 0, 0, "table_size p2=1"),
+        (FSC_READ_FAN_SPEED, 0, 0, 0, "fan_speed p2=0"),
+        (FSC_READ_FAN_SPEED, 1, 0, 0, "fan_speed p2=1"),
+        (FSC_READ_FAN_SPEED, 0, 1, 0, "fan_speed p2=0 d0=1"),
+        (FSC_READ_FAN_SPEED, 1, 1, 0, "fan_speed p2=1 d0=1"),
+        // Try sub-commands 0x00, 0x02, 0x06 (unexplored)
+        (0x00, 0, 0, 0, "sub=0x00 p2=0"),
+        (0x02, 0, 0, 0, "sub=0x02 p2=0"),
+        (0x06, 0, 0, 0, "sub=0x06 p2=0"),
+        (FSC_RESET_AUTO, 0, 0, 0, "reset_auto (0xFF)"),
     ];
 
-    for &(argc, d0, d1, desc) in variations.iter() {
-        let err = unsafe { try_slpc_event(base, 7, argc, d0, d1) };
-        pr_info!("  {}: err={:#06x}\n", desc, err);
-    }
-
-    // =====================================================================
-    // Step 6: Try high event IDs (vendor extensions?)
-    // =====================================================================
-
-    pr_info!("--- SLPC high event IDs (16-31, argc=0) ---\n");
-    for event_id in 16..32u32 {
-        let err = unsafe { try_slpc_event(base, event_id, 0, 0, 0) };
-        if err != 0x0030 {
-            // Only log non-0x30 results to avoid noise
-            pr_info!("  event={:2}: err={:#06x}\n", event_id, err);
+    for &(subcmd, param2, d0_in, d1_in, desc) in probes.iter() {
+        let cmd = mbox_cmd(CMD_FAN_SPEED, subcmd, param2);
+        match unsafe { pcode_cmd(base, cmd, d0_in, d1_in) } {
+            Ok((err, d0, d1)) => {
+                pr_info!(
+                    "  {}: {} d0={:#010x} d1={:#010x}\n",
+                    desc, pcode_err_str(err), d0, d1
+                );
+            }
+            Err(_) => pr_info!("  {}: TIMEOUT\n", desc),
         }
     }
-    pr_info!("  (events showing only non-0x30 results, all others = 0x0030)\n");
 
     // =====================================================================
-    // Step 7: Try non-SLPC GuC actions via MMIO to verify path works
+    // Step 3: Full sub-command sweep (0x00-0x0F)
+    //
+    // Quick sweep of low sub-commands to find any new ones that respond.
     // =====================================================================
 
-    pr_info!("--- Non-SLPC GuC action test ---\n");
-
-    // HOST2GUC_SELF_CFG = 0x0508 (self-config, used during init)
-    // This should be harmless as a read/query
-    let action_self_cfg: [u32; 4] = [0x0508, 0, 0, 0];
-    // Clear scratch
-    for i in 0..8_usize {
-        unsafe { mmio_write32(base, GUC_SOFT_SCRATCH_BASE + i * 4, 0) };
-    }
-    match unsafe { guc_send_mmio(base, &action_self_cfg) } {
-        Ok(resp) => {
-            let resp_type = (resp >> 28) & 0x7;
-            let error = resp & 0xFFFF;
-            pr_info!("  SELF_CFG(0x0508): type={} err={:#06x} resp={:#010x}\n",
-                resp_type, error, resp);
+    pr_info!("--- PCODE 0x7D sub-command sweep (0x00-0x0F, p2=0) ---\n");
+    for sub in 0..16u32 {
+        let cmd = mbox_cmd(CMD_FAN_SPEED, sub, 0);
+        match unsafe { pcode_cmd(base, cmd, 0, 0) } {
+            Ok((err, d0, d1)) => {
+                if err != PCODE_OK || d0 != 0 || d1 != 0 {
+                    pr_info!(
+                        "  sub={:#04x}: {} d0={:#010x} d1={:#010x} ***\n",
+                        sub, pcode_err_str(err), d0, d1
+                    );
+                } else {
+                    pr_info!("  sub={:#04x}: OK d0=0 d1=0\n", sub);
+                }
+            }
+            Err(_) => pr_info!("  sub={:#04x}: TIMEOUT\n", sub),
         }
-        Err(_) => pr_info!("  SELF_CFG(0x0508): TIMEOUT\n"),
     }
 
     // =====================================================================
-    // Step 8: Release forcewake
+    // Step 4: Duty cycle write test (only if PCODE seems alive)
     // =====================================================================
 
-    unsafe { fw_gt_put(base) };
+    pr_info!("--- PCODE 0x7D duty write test ---\n");
 
-    // =====================================================================
-    // Step 9: Check PCODE after all the experiments
-    // =====================================================================
+    let duty_tests: [(u32, u32, u32, &str); 4] = [
+        (0, 128, 0, "sub=01 p2=0 d0=128"),
+        (0, 200, 0, "sub=01 p2=0 d0=200"),
+        (1, 128, 0, "sub=01 p2=1 d0=128"),
+        (1, 200, 0, "sub=01 p2=1 d0=200"),
+    ];
 
-    pr_info!("--- PCODE 0x7D after sweep ---\n");
-    let cmd2 = mbox_cmd(CMD_FAN_SPEED, FSC_READ_FAN_COUNT, 0);
-    match unsafe { pcode_cmd(base, cmd2, 0, 0) } {
-        Ok((err, d0, _)) => pr_info!("  fan_count: {} d0={:#x}\n", pcode_err_str(err), d0),
-        Err(_) => pr_info!("  fan_count: TIMEOUT\n"),
+    for &(param2, d0_in, d1_in, desc) in duty_tests.iter() {
+        let cmd = mbox_cmd(CMD_FAN_SPEED, FSC_WRITE_DUTY, param2);
+        match unsafe { pcode_cmd(base, cmd, d0_in, d1_in) } {
+            Ok((err, d0, d1)) => {
+                pr_info!(
+                    "  {}: {} d0={:#010x} d1={:#010x}\n",
+                    desc, pcode_err_str(err), d0, d1
+                );
+            }
+            Err(_) => pr_info!("  {}: TIMEOUT\n", desc),
+        }
     }
 
-    // Quick RPM check
+    // Read back fan speed after duty writes
+    pr_info!("--- Fan speed readback after duty writes ---\n");
+    for fan_idx in 0..2u32 {
+        let cmd = mbox_cmd(CMD_FAN_SPEED, FSC_READ_FAN_SPEED, fan_idx);
+        match unsafe { pcode_cmd(base, cmd, 0, 0) } {
+            Ok((err, d0, d1)) => {
+                pr_info!(
+                    "  fan{}: {} d0={:#010x} d1={:#010x}\n",
+                    fan_idx, pcode_err_str(err), d0, d1
+                );
+            }
+            Err(_) => pr_info!("  fan{}: TIMEOUT\n", fan_idx),
+        }
+    }
+
+    // =====================================================================
+    // Step 5: Fan RPM measurement
+    // =====================================================================
+
     unsafe { read_fan_rpm(base) };
 
-    pr_info!("=== Phase 6a.1 diagnostic end ===\n");
+    // =====================================================================
+    // Step 6: Reset to auto
+    // =====================================================================
+
+    pr_info!("--- Cleanup: reset to auto ---\n");
+    let cmd = mbox_cmd(CMD_FAN_SPEED, FSC_RESET_AUTO, 0);
+    match unsafe { pcode_cmd(base, cmd, 0, 0) } {
+        Ok((err, d0, d1)) => {
+            pr_info!(
+                "  reset_auto: {} d0={:#010x} d1={:#010x}\n",
+                pcode_err_str(err), d0, d1
+            );
+        }
+        Err(_) => pr_info!("  reset_auto: TIMEOUT\n"),
+    }
+
+    pr_info!("=== Phase 6b probe end ===\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -677,7 +380,7 @@ unsafe impl Sync for XePcode {}
 
 impl kernel::Module for XePcode {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        pr_info!("loading — Phase 6a.1 GuC SLPC diagnostic sweep\n");
+        pr_info!("loading — Phase 6b PCODE verify after i915 FAN_SERVICE patch\n");
 
         let pdev = unsafe { bindings::pci_get_class(PCI_CLASS_VGA, core::ptr::null_mut()) };
 
@@ -727,12 +430,9 @@ impl kernel::Module for XePcode {
             return Err(ENOMEM);
         }
 
-        pr_info!(
-            "MMIO mapped at {:p} (size {:#x}, BAR0 len {:#x})\n",
-            mmio_base, MMIO_MAP_SIZE, bar0_len
-        );
+        pr_info!("MMIO mapped at {:p}\n", mmio_base);
 
-        unsafe { run_phase6a(mmio_base) };
+        unsafe { run_phase6b(mmio_base) };
 
         Ok(XePcode { mmio_base })
     }
