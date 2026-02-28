@@ -2,12 +2,11 @@
 
 //! Intel Arc discrete GPU PCODE mailbox probe + fan/thermal readout.
 //!
-//! Phase 2: Reads fan RPM from MMIO pulse counter registers, GPU/VRAM
-//! temperatures, voltage, and probes PCODE fan commands with data inputs.
+//! Phase 3: Accurate fan RPM via ktime, per-fan register block analysis,
+//! PCODE fan command probing with param2 encoding and DATA1 reads.
 //!
-//! This module does NOT bind the PCI device (xe already owns it). Instead it
-//! locates the GPU via `pci_get_class`, reads BAR0, and maps the register
-//! region directly.
+//! This module does NOT bind the PCI device. It locates the GPU via
+//! `pci_get_class`, reads BAR0, and maps the register region directly.
 
 use kernel::bindings;
 use kernel::prelude::*;
@@ -18,7 +17,6 @@ use kernel::prelude::*;
 
 const PCODE_MAILBOX: usize = 0x13_8124;
 const PCODE_DATA0: usize = 0x13_8128;
-#[allow(dead_code)]
 const PCODE_DATA1: usize = 0x13_812C;
 
 const PCODE_READY: u32 = 1 << 31;
@@ -45,32 +43,25 @@ const CMD_FAN_SPEED: u32 = 0x7D;
 const CMD_THERMAL_INFO: u32 = 0x25;
 
 // ---------------------------------------------------------------------------
-// Fan / thermal MMIO registers (from xe_pcode_regs.h, xe_hwmon.c)
+// Fan / thermal MMIO registers
 // ---------------------------------------------------------------------------
 
-/// Fan 1 pulse counter (2 pulses per rotation, monotonically increasing).
-const FAN_1_SPEED: usize = 0x13_8140;
-/// Fan 2 pulse counter.
-const FAN_2_SPEED: usize = 0x13_8170;
-/// Fan 3 pulse counter.
-const FAN_3_SPEED: usize = 0x13_81A0;
+/// Fan pulse counter base addresses (stride 0x30, 12 DWORDs per block).
+const FAN_1_BASE: usize = 0x13_8140;
+const FAN_2_BASE: usize = 0x13_8170;
+const FAN_BLOCK_SIZE: usize = 0x30;
+/// Number of DWORDs per fan block.
+const FAN_BLOCK_DWORDS: usize = FAN_BLOCK_SIZE / 4;
 
 /// GT_PERF_STATUS — bits [10:0] = voltage in units of 2.5 mV.
 const GT_PERF_STATUS: usize = 0x13_81B4;
 
 /// Package temperature (DG2: 0x145978, BMG: 0x138434).
-/// We read both and report whichever is non-zero.
 const PKG_TEMP_DG2: usize = 0x14_5978;
 const PKG_TEMP_BMG: usize = 0x13_8434;
 
-/// VRAM temperature (BMG).
+/// VRAM temperature.
 const VRAM_TEMP: usize = 0x13_82C0;
-
-/// We scan the register neighborhood around the fan pulse counters
-/// looking for any PWM duty-cycle or fan-control registers.
-/// Range: 0x138130 – 0x1381D0 (stride 4).
-const FAN_REGION_START: usize = 0x13_8130;
-const FAN_REGION_END: usize = 0x13_81D0;
 
 /// MMIO map size — must cover highest register (0x145978 for DG2 pkg temp).
 const MMIO_MAP_SIZE: usize = 0x14_6000;
@@ -90,7 +81,7 @@ module! {
     type: XePcode,
     name: "xe_pcode",
     authors: ["caniko"],
-    description: "Intel Arc GPU fan/thermal probe (Phase 2)",
+    description: "Intel Arc GPU fan/thermal probe (Phase 3)",
     license: "GPL",
 }
 
@@ -116,22 +107,25 @@ unsafe fn mmio_write32(base: *mut core::ffi::c_void, offset: usize, val: u32) {
 // PCODE mailbox I/O
 // ---------------------------------------------------------------------------
 
+/// Issue a PCODE mailbox command and return (err_code, data0, data1).
+///
 /// # Safety
 /// `base` must cover PCODE registers.
-unsafe fn pcode_read(
+unsafe fn pcode_cmd(
     base: *mut core::ffi::c_void,
     cmd: u32,
-    data: u32,
-) -> Result<(u32, u32)> {
-    unsafe { mmio_write32(base, PCODE_DATA0, data) };
+    data0_in: u32,
+) -> Result<(u32, u32, u32)> {
+    unsafe { mmio_write32(base, PCODE_DATA0, data0_in) };
     unsafe { mmio_write32(base, PCODE_MAILBOX, cmd | PCODE_READY) };
 
     for _ in 0..PCODE_POLL_LIMIT {
         let mbox = unsafe { mmio_read32(base, PCODE_MAILBOX) };
         if mbox & PCODE_READY == 0 {
             let err_code = mbox & 0xFF;
-            let data0 = unsafe { mmio_read32(base, PCODE_DATA0) };
-            return Ok((err_code, data0));
+            let d0 = unsafe { mmio_read32(base, PCODE_DATA0) };
+            let d1 = unsafe { mmio_read32(base, PCODE_DATA1) };
+            return Ok((err_code, d0, d1));
         }
         core::hint::spin_loop();
     }
@@ -147,56 +141,106 @@ fn pcode_err_str(code: u32) -> &'static str {
         PCODE_ILLEGAL_DATA => "ILLEGAL_DATA",
         PCODE_ILLEGAL_SUBCMD => "ILLEGAL_SUBCMD",
         PCODE_LOCKED => "LOCKED",
-        PCODE_GT_RATIO_OOR => "GT_RATIO_OUT_OF_RANGE",
+        PCODE_GT_RATIO_OOR => "GT_RATIO_OOR",
         PCODE_REJECTED => "REJECTED",
         _ => "UNKNOWN",
     }
 }
 
 // ---------------------------------------------------------------------------
-// Probe logic
+// Phase 3 probes
 // ---------------------------------------------------------------------------
 
-/// Read fan pulse counter registers and compute approximate RPM.
-/// Takes two readings ~10ms apart (busy-wait with spin_loop).
+/// Read fan RPM using ktime for accurate timing.
+/// Takes two pulse counter readings 200ms apart via msleep.
 ///
 /// # Safety
 /// `base` must be a valid ioremap'd pointer.
 unsafe fn read_fan_rpm(base: *mut core::ffi::c_void) {
-    pr_info!("--- Fan RPM (pulse counter delta) ---\n");
+    pr_info!("--- Fan RPM (ktime + msleep) ---\n");
 
-    let regs: [(usize, &str); 3] = [
-        (FAN_1_SPEED, "Fan 1"),
-        (FAN_2_SPEED, "Fan 2"),
-        (FAN_3_SPEED, "Fan 3"),
+    let fans: [(usize, &str); 2] = [
+        (FAN_1_BASE, "Fan 1"),
+        (FAN_2_BASE, "Fan 2"),
     ];
 
-    // First sample
-    let mut sample1 = [0u32; 3];
-    for (i, &(reg, _)) in regs.iter().enumerate() {
-        sample1[i] = unsafe { mmio_read32(base, reg) };
+    // First sample + timestamp (ktime_t is i64 nanoseconds)
+    let t1 = unsafe { bindings::ktime_get() };
+    let mut s1 = [0u32; 2];
+    for (i, &(reg, _)) in fans.iter().enumerate() {
+        s1[i] = unsafe { mmio_read32(base, reg) };
     }
 
-    // Busy-wait ~10ms (10_000 iterations of spin_loop ~ a few ms on modern x86).
-    // This is coarse but sufficient for a one-shot probe.
-    for _ in 0..100_000_u32 {
-        core::hint::spin_loop();
-    }
+    // Sleep 200ms for measurable delta
+    unsafe { bindings::msleep(200) };
 
-    // Second sample
-    for (i, &(reg, name)) in regs.iter().enumerate() {
+    // Second sample + timestamp
+    let t2 = unsafe { bindings::ktime_get() };
+    let elapsed_ms = ((t2 - t1) / 1_000_000) as u64;
+
+    for (i, &(reg, name)) in fans.iter().enumerate() {
         let s2 = unsafe { mmio_read32(base, reg) };
-        let delta = s2.wrapping_sub(sample1[i]);
+        let delta = s2.wrapping_sub(s1[i]);
+        // 2 pulses per rotation: rotations = delta / 2
+        // RPM = rotations * 60000 / elapsed_ms
+        let rpm = if elapsed_ms > 0 && delta > 0 {
+            (delta as u64) * 60_000 / (2 * elapsed_ms)
+        } else {
+            0
+        };
         pr_info!(
-            "  {}: count1={} count2={} delta={}\n",
+            "  {}: cnt1={} cnt2={} delta={} elapsed={}ms rpm={}\n",
             name,
-            sample1[i],
+            s1[i],
             s2,
-            delta
+            delta,
+            elapsed_ms,
+            rpm
         );
-        // Each delta unit = 0.5 rotations over our sample period.
-        // Proper RPM calc needs known time delta — for now just log raw counts.
-        // The xe driver uses jiffies; we just report the counter values.
+    }
+}
+
+/// Dump all 12 DWORDs in each fan block, twice with 100ms delay,
+/// to identify counters (values that change) vs config (static).
+///
+/// # Safety
+/// `base` must be a valid ioremap'd pointer.
+unsafe fn dump_fan_blocks(base: *mut core::ffi::c_void) {
+    pr_info!("--- Per-fan block register dump (2 samples, 100ms apart) ---\n");
+
+    let blocks: [(usize, &str); 2] = [
+        (FAN_1_BASE, "Fan1"),
+        (FAN_2_BASE, "Fan2"),
+    ];
+
+    for &(block_base, name) in blocks.iter() {
+        // First sample
+        let mut s1 = [0u32; 12];
+        for j in 0..FAN_BLOCK_DWORDS {
+            s1[j] = unsafe { mmio_read32(base, block_base + j * 4) };
+        }
+
+        unsafe { bindings::msleep(100) };
+
+        // Second sample + diff
+        pr_info!("  [{}] base={:#08x}\n", name, block_base);
+        for j in 0..FAN_BLOCK_DWORDS {
+            let s2 = unsafe { mmio_read32(base, block_base + j * 4) };
+            let addr = block_base + j * 4;
+            let delta = s2.wrapping_sub(s1[j]);
+            if s1[j] != 0 || s2 != 0 {
+                let tag = if delta != 0 { "COUNTER" } else { "static " };
+                pr_info!(
+                    "    +{:#04x} [{:#08x}] = {:#010x} -> {:#010x} d={} ({})\n",
+                    j * 4,
+                    addr,
+                    s1[j],
+                    s2,
+                    delta,
+                    tag
+                );
+            }
+        }
     }
 }
 
@@ -212,12 +256,11 @@ unsafe fn read_thermals(base: *mut core::ffi::c_void) {
     let vram = unsafe { mmio_read32(base, VRAM_TEMP) };
     let gt_perf = unsafe { mmio_read32(base, GT_PERF_STATUS) };
 
-    pr_info!("  PKG_TEMP (DG2 0x145978): {:#010x}\n", pkg_dg2);
+    pr_info!("  PKG_TEMP (DG2 0x145978): {:#010x} = {} C\n", pkg_dg2, pkg_dg2);
     pr_info!("  PKG_TEMP (BMG 0x138434): {:#010x}\n", pkg_bmg);
-    pr_info!("  VRAM_TEMP    (0x1382c0): {:#010x}\n", vram);
+    pr_info!("  VRAM_TEMP    (0x1382c0): {:#010x} = {} C\n", vram, vram);
 
     let voltage_raw = gt_perf & 0x7FF;
-    // voltage in mV = raw * 2.5
     let voltage_mv = voltage_raw * 25 / 10;
     pr_info!(
         "  GT_PERF_STATUS (0x1381b4): {:#010x} => voltage ~{} mV\n",
@@ -226,130 +269,131 @@ unsafe fn read_thermals(base: *mut core::ffi::c_void) {
     );
 }
 
-/// Dump the register neighborhood around fan pulse counters.
-/// Looking for PWM duty, fan mode, or other control registers.
-///
-/// # Safety
-/// `base` must be a valid ioremap'd pointer.
-unsafe fn scan_fan_region(base: *mut core::ffi::c_void) {
-    pr_info!("--- Fan region register scan (0x138130-0x1381D0) ---\n");
-
-    let mut offset = FAN_REGION_START;
-    while offset <= FAN_REGION_END {
-        let val = unsafe { mmio_read32(base, offset) };
-        if val != 0 {
-            pr_info!("  [{:#08x}] = {:#010x}\n", offset, val);
-        }
-        offset += 4;
-    }
-}
-
-/// Probe FAN_SPEED_CONTROL (0x7D) subcommands with various DATA0 inputs.
+/// Probe PCODE 0x7D (FAN_SPEED_CONTROL) with multiple encodings:
+///   1. Subcmds 0x0-0xF with fan_idx in DATA0 (Phase 2 style)
+///   2. Subcmds 0x0-0xF with fan_idx in param2 (bits [23:16] of cmd)
+///   3. Windows-style packed DATA0: (temp << 16) | speed_percent
+/// Also reads DATA1 from every response.
 ///
 /// # Safety
 /// `base` must be a valid ioremap'd pointer.
 unsafe fn probe_fan_pcode(base: *mut core::ffi::c_void) {
-    pr_info!("--- FAN_SPEED_CONTROL PCODE (0x7D) ---\n");
+    pr_info!("--- PCODE 0x7D experiments ---\n");
 
-    // Subcmd 0x4 = READ_NUM_FANS (known, broken on DG2 but try anyway)
-    let cmd = CMD_FAN_SPEED | (0x4 << 8);
-    match unsafe { pcode_read(base, cmd, 0) } {
-        Ok((err, data)) => {
-            pr_info!(
-                "  READ_NUM_FANS: {} (err={:#x}) data={:#010x}\n",
-                pcode_err_str(err),
-                err,
-                data
-            );
-        }
-        Err(_) => {
-            pr_info!("  READ_NUM_FANS: POLL_TIMEOUT\n");
+    // Experiment 1: subcmds with fan_idx in param2 (bits 23:16)
+    pr_info!("  [exp1] fan_idx in param2 (cmd bits 23:16):\n");
+    for subcmd in 0x0..=0xF_u32 {
+        for fan_idx in 0..=1_u32 {
+            let cmd = CMD_FAN_SPEED | (subcmd << 8) | (fan_idx << 16);
+            match unsafe { pcode_cmd(base, cmd, 0) } {
+                Ok((err, d0, d1)) => {
+                    if (err == PCODE_OK && (d0 != 0 || d1 != 0)) || err != PCODE_OK {
+                        pr_info!(
+                            "    sub={:#x} p2={}: {} d0={:#010x} d1={:#010x}\n",
+                            subcmd, fan_idx, pcode_err_str(err), d0, d1
+                        );
+                    }
+                }
+                Err(_) => {
+                    pr_info!("    sub={:#x} p2={}: TIMEOUT\n", subcmd, fan_idx);
+                }
+            }
         }
     }
 
-    // Probe subcmds 0x0-0xF with DATA0 = fan_index (0, 1)
-    // to see if any return meaningful data when given a fan index.
-    for subcmd in 0x0..=0xF_u32 {
-        for fan_idx in 0..=1_u32 {
-            let cmd_enc = CMD_FAN_SPEED | (subcmd << 8);
-            match unsafe { pcode_read(base, cmd_enc, fan_idx) } {
-                Ok((err, data)) => {
-                    if err == PCODE_OK && data != 0 {
+    // Experiment 2: subcmd 0x0-0x3 with Windows-style packed DATA0
+    // Read-only probes: speed=0 should be safe (not setting anything)
+    pr_info!("  [exp2] Windows-style packed DATA0 (temp:speed 16:16):\n");
+    let temps: [u32; 3] = [0, 50, 80];
+    for subcmd in 0x0..=0x5_u32 {
+        for &temp in temps.iter() {
+            // DATA0 = (temp << 16) | 0  (speed = 0, read-style)
+            let packed = temp << 16;
+            let cmd = CMD_FAN_SPEED | (subcmd << 8);
+            match unsafe { pcode_cmd(base, cmd, packed) } {
+                Ok((err, d0, d1)) => {
+                    if (err == PCODE_OK && (d0 != packed || d1 != 0)) || err != PCODE_OK {
                         pr_info!(
-                            "  subcmd={:#x} fan={}: OK data={:#010x}\n",
-                            subcmd,
-                            fan_idx,
-                            data
-                        );
-                    } else if err != PCODE_OK {
-                        pr_info!(
-                            "  subcmd={:#x} fan={}: {} (err={:#x})\n",
-                            subcmd,
-                            fan_idx,
-                            pcode_err_str(err),
-                            err
+                            "    sub={:#x} data={:#010x}: {} d0={:#010x} d1={:#010x}\n",
+                            subcmd, packed, pcode_err_str(err), d0, d1
                         );
                     }
-                    // Skip logging OK+data=0 (uninteresting)
                 }
                 Err(_) => {
-                    pr_info!(
-                        "  subcmd={:#x} fan={}: POLL_TIMEOUT\n",
-                        subcmd,
-                        fan_idx
-                    );
+                    pr_info!("    sub={:#x} data={:#010x}: TIMEOUT\n", subcmd, packed);
+                }
+            }
+        }
+    }
+
+    // Experiment 3: subcmds with both param2 AND data0 set
+    pr_info!("  [exp3] param2=fan_idx + DATA0=subcmd-specific:\n");
+    for subcmd in 0x0..=0x8_u32 {
+        let cmd = CMD_FAN_SPEED | (subcmd << 8) | (0 << 16); // fan 0
+        // Try data values 0, 1, 0xFF, 0xFFFF
+        let data_vals: [u32; 4] = [0, 1, 0xFF, 0xFFFF];
+        for &dv in data_vals.iter() {
+            match unsafe { pcode_cmd(base, cmd, dv) } {
+                Ok((err, d0, d1)) => {
+                    if (err == PCODE_OK && (d0 != dv || d1 != 0)) || err != PCODE_OK {
+                        pr_info!(
+                            "    sub={:#x} data={:#x}: {} d0={:#010x} d1={:#010x}\n",
+                            subcmd, dv, pcode_err_str(err), d0, d1
+                        );
+                    }
+                }
+                Err(_) => {
+                    pr_info!("    sub={:#x} data={:#x}: TIMEOUT\n", subcmd, dv);
                 }
             }
         }
     }
 }
 
-/// Probe THERMAL_INFO (0x25) with data inputs.
+/// Probe THERMAL_INFO (0x25) subcommands.
 ///
 /// # Safety
 /// `base` must be a valid ioremap'd pointer.
 unsafe fn probe_thermal_pcode(base: *mut core::ffi::c_void) {
     pr_info!("--- THERMAL_INFO PCODE (0x25) ---\n");
 
-    let subcmds: [(&str, u32); 3] = [
-        ("LIMITS", 0x0),
-        ("CONFIG", 0x1),
-        ("DATA", 0x2),
-    ];
-
-    for &(name, subcmd) in subcmds.iter() {
+    for subcmd in 0x0..=0xF_u32 {
         let cmd = CMD_THERMAL_INFO | (subcmd << 8);
-        match unsafe { pcode_read(base, cmd, 0) } {
-            Ok((err, data)) => {
-                pr_info!(
-                    "  {}: {} (err={:#x}) data={:#010x}\n",
-                    name,
-                    pcode_err_str(err),
-                    err,
-                    data
-                );
+        match unsafe { pcode_cmd(base, cmd, 0) } {
+            Ok((err, d0, d1)) => {
+                if err == PCODE_OK && (d0 != 0 || d1 != 0) {
+                    pr_info!(
+                        "  sub={:#x}: OK d0={:#010x} d1={:#010x}\n",
+                        subcmd, d0, d1
+                    );
+                } else if err != PCODE_OK {
+                    pr_info!(
+                        "  sub={:#x}: {} (err={:#x})\n",
+                        subcmd, pcode_err_str(err), err
+                    );
+                }
             }
             Err(_) => {
-                pr_info!("  {}: POLL_TIMEOUT\n", name);
+                pr_info!("  sub={:#x}: TIMEOUT\n", subcmd);
             }
         }
     }
 }
 
-/// Run all Phase 2 probes.
+/// Run all Phase 3 probes.
 ///
 /// # Safety
 /// `base` must be a valid ioremap'd pointer covering all accessed registers.
 unsafe fn run_probes(base: *mut core::ffi::c_void) {
-    pr_info!("=== Phase 2 probe begin ===\n");
+    pr_info!("=== Phase 3 probe begin ===\n");
 
     unsafe { read_fan_rpm(base) };
+    unsafe { dump_fan_blocks(base) };
     unsafe { read_thermals(base) };
-    unsafe { scan_fan_region(base) };
     unsafe { probe_fan_pcode(base) };
     unsafe { probe_thermal_pcode(base) };
 
-    pr_info!("=== Phase 2 probe end ===\n");
+    pr_info!("=== Phase 3 probe end ===\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +409,7 @@ unsafe impl Sync for XePcode {}
 
 impl kernel::Module for XePcode {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        pr_info!("loading — Phase 2 fan/thermal probe\n");
+        pr_info!("loading — Phase 3 fan/thermal probe\n");
 
         let pdev = unsafe { bindings::pci_get_class(PCI_CLASS_VGA, core::ptr::null_mut()) };
 
