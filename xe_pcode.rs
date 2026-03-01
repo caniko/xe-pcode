@@ -1,14 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Intel Arc discrete GPU fan control — Phase 7b: Extended fan register write test.
+//! Intel Arc discrete GPU fan control — Phase 8: Long-shot experiments.
 //!
-//! Phase 7 confirmed Fan1 +08 (0x138148) is writable but 2s was too short
-//! to observe RPM changes.  This phase tests extreme values (0x00, 0x40, 0xFF)
-//! with 10s waits between measurements.  Also tries Fan1 +0C and other
-//! candidate control registers.
+//! Experiment A: PCODE THERMAL_INFO subcmds 0x4-0xF with non-zero DATA0.
+//!   Previous phases showed ILLEGAL_DATA — they're implemented but want
+//!   specific input values.  We try common thermal/fan parameters.
+//!
+//! Experiment B: Windows KMD fan init sequence — write 0x80008000 to +0x18,
+//!   0x10 to +0x20, then re-probe PCODE 0x7D and check for behavior changes.
 
 use kernel::bindings;
 use kernel::prelude::*;
+
+// ---------------------------------------------------------------------------
+// PCODE mailbox registers
+// ---------------------------------------------------------------------------
+
+const PCODE_MAILBOX: usize = 0x13_8124;
+const PCODE_DATA0: usize = 0x13_8128;
+const PCODE_DATA1: usize = 0x13_812C;
+
+// PCODE commands
+const FAN_SPEED_CONTROL: u8 = 0x7D;
+const THERMAL_INFO: u8 = 0x07;
 
 // ---------------------------------------------------------------------------
 // Fan MMIO registers (PCU area)
@@ -17,7 +31,7 @@ use kernel::prelude::*;
 const FAN_1_BASE: usize = 0x13_8140;
 const FAN_2_BASE: usize = 0x13_8170;
 
-// Thermal / voltage
+// Thermal
 const PKG_TEMP_DG2: usize = 0x14_5978;
 const VRAM_TEMP: usize = 0x13_82C0;
 const MMIO_MAP_SIZE: usize = 0x14_6000;
@@ -30,7 +44,7 @@ module! {
     type: XePcode,
     name: "xe_pcode",
     authors: ["caniko"],
-    description: "Intel Arc GPU fan control (Phase 7b — extended fan register write test)",
+    description: "Intel Arc GPU fan control (Phase 8 — long-shot experiments)",
     license: "GPL",
 }
 
@@ -49,24 +63,53 @@ unsafe fn mmio_write32(base: *mut core::ffi::c_void, offset: usize, val: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Measurement helpers
+// PCODE mailbox helper
 // ---------------------------------------------------------------------------
 
-unsafe fn measure_rpm(base: *mut core::ffi::c_void, fan_base: usize, duration_ms: u32) -> (u32, u64) {
-    let s1 = unsafe { mmio_read32(base, fan_base) };
-    let t1 = unsafe { bindings::ktime_get() };
-    unsafe { bindings::msleep(duration_ms) };
-    let s2 = unsafe { mmio_read32(base, fan_base) };
-    let t2 = unsafe { bindings::ktime_get() };
-    let elapsed = ((t2 - t1) / 1_000_000) as u64;
-    let delta = s2.wrapping_sub(s1);
-    let rpm = if elapsed > 0 && delta > 0 {
-        (delta as u64) * 60_000 / (2 * elapsed)
-    } else {
-        0
-    };
-    (delta, rpm)
+/// Send a PCODE command and return (DATA0, DATA1, success).
+/// command word = 0x80000000 | (param2 << 16) | (subcmd << 8) | cmd
+unsafe fn pcode_send(
+    base: *mut core::ffi::c_void,
+    cmd: u8,
+    subcmd: u8,
+    param2: u16,
+    data0: u32,
+    data1: u32,
+) -> (u32, u32, bool) {
+    let command = 0x8000_0000u32
+        | ((param2 as u32) << 16)
+        | ((subcmd as u32) << 8)
+        | (cmd as u32);
+
+    // Write data registers first
+    unsafe { mmio_write32(base, PCODE_DATA0, data0) };
+    unsafe { mmio_write32(base, PCODE_DATA1, data1) };
+
+    // Write command (bit 31 = GO)
+    unsafe { mmio_write32(base, PCODE_MAILBOX, command) };
+
+    // Poll for completion (bit 31 clears when done), timeout ~10ms
+    let mut timeout = 1000u32;
+    loop {
+        unsafe { bindings::udelay(10) };
+        let status = unsafe { mmio_read32(base, PCODE_MAILBOX) };
+        if status & 0x8000_0000 == 0 {
+            // Done — check error bits [7:0] of status
+            let err = status & 0xFF;
+            let d0 = unsafe { mmio_read32(base, PCODE_DATA0) };
+            let d1 = unsafe { mmio_read32(base, PCODE_DATA1) };
+            return (d0, d1, err == 0);
+        }
+        timeout -= 1;
+        if timeout == 0 {
+            return (0, 0, false);
+        }
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Measurement helpers
+// ---------------------------------------------------------------------------
 
 unsafe fn measure_both_fans(base: *mut core::ffi::c_void, label: &str) {
     let s1_f1 = unsafe { mmio_read32(base, FAN_1_BASE) };
@@ -89,147 +132,191 @@ unsafe fn measure_both_fans(base: *mut core::ffi::c_void, label: &str) {
     pr_info!("  [{}] Fan1={} RPM  Fan2={} RPM  GPU={}C\n", label, rpm_f1, rpm_f2, temp);
 }
 
-/// Phase 7b: Extended fan register write tests.
-unsafe fn run_phase7b(base: *mut core::ffi::c_void) {
-    pr_info!("=== Phase 7b: Extended fan register write test ===\n");
+// ---------------------------------------------------------------------------
+// Experiment A: THERMAL_INFO PCODE subcmds with non-zero DATA0
+// ---------------------------------------------------------------------------
 
-    let temp = unsafe { mmio_read32(base, PKG_TEMP_DG2) };
-    let vram = unsafe { mmio_read32(base, VRAM_TEMP) };
-    pr_info!("  GPU: {} C  VRAM: {} C\n", temp, vram);
+unsafe fn experiment_a(base: *mut core::ffi::c_void) {
+    pr_info!("=== Experiment A: THERMAL_INFO (0x07) subcmds 0x4-0xF with non-zero DATA0 ===\n");
 
-    // =====================================================================
-    // Step 1: Baseline RPM
-    // =====================================================================
+    // First, re-check current THERMAL_INFO subcmds with DATA0=0 as baseline
+    pr_info!("--- Baseline: DATA0=0 ---\n");
+    for subcmd in 0x04u8..=0x0F {
+        let (d0, d1, ok) = unsafe { pcode_send(base, THERMAL_INFO, subcmd, 0, 0, 0) };
+        pr_info!("  THERMAL_INFO sub={:#04x} DATA0=0 → d0={:#010x} d1={:#010x} ok={}\n",
+                 subcmd, d0, d1, ok);
+    }
 
-    pr_info!("--- Step 1: Baseline ---\n");
-    unsafe { measure_both_fans(base, "baseline") };
+    // Try with DATA0 = 1 (fan index? thermal zone index?)
+    pr_info!("--- DATA0=1 ---\n");
+    for subcmd in 0x04u8..=0x0F {
+        let (d0, d1, ok) = unsafe { pcode_send(base, THERMAL_INFO, subcmd, 0, 1, 0) };
+        pr_info!("  THERMAL_INFO sub={:#04x} DATA0=1 → d0={:#010x} d1={:#010x} ok={}\n",
+                 subcmd, d0, d1, ok);
+    }
 
+    // Try with DATA0 = 2 (second fan?)
+    pr_info!("--- DATA0=2 ---\n");
+    for subcmd in 0x04u8..=0x0F {
+        let (d0, d1, ok) = unsafe { pcode_send(base, THERMAL_INFO, subcmd, 0, 2, 0) };
+        pr_info!("  THERMAL_INFO sub={:#04x} DATA0=2 → d0={:#010x} d1={:#010x} ok={}\n",
+                 subcmd, d0, d1, ok);
+    }
+
+    // Try FAN_SPEED_CONTROL (0x7D) subcmds with various DATA0 values
+    pr_info!("--- FAN_SPEED_CONTROL (0x7D) with non-zero DATA0 ---\n");
+    let data0_vals: [u32; 6] = [1, 2, 0x100, 0x200, 0x1000000, 0x2000000];
+    for subcmd in 0x00u8..=0x08 {
+        for &d0_in in &data0_vals {
+            let (d0, d1, ok) = unsafe { pcode_send(base, FAN_SPEED_CONTROL, subcmd, 0, d0_in, 0) };
+            if ok || d0 != 0 || d1 != 0 {
+                pr_info!("  FSC sub={:#04x} DATA0={:#010x} → d0={:#010x} d1={:#010x} ok={}\n",
+                         subcmd, d0_in, d0, d1, ok);
+            }
+        }
+    }
+
+    // Also try FAN_SPEED_CONTROL with param2 (upper 16 bits of command word)
+    pr_info!("--- FAN_SPEED_CONTROL (0x7D) with param2 ---\n");
+    for param2 in [1u16, 2, 0x100, 0x200] {
+        for subcmd in 0x00u8..=0x08 {
+            let (d0, d1, ok) = unsafe { pcode_send(base, FAN_SPEED_CONTROL, subcmd, param2, 0, 0) };
+            if ok || d0 != 0 || d1 != 0 {
+                pr_info!("  FSC sub={:#04x} p2={:#06x} → d0={:#010x} d1={:#010x} ok={}\n",
+                         subcmd, param2, d0, d1, ok);
+            }
+        }
+    }
+
+    pr_info!("=== Experiment A end ===\n");
+}
+
+// ---------------------------------------------------------------------------
+// Experiment B: Windows KMD fan init sequence
+// ---------------------------------------------------------------------------
+
+unsafe fn experiment_b(base: *mut core::ffi::c_void) {
+    pr_info!("=== Experiment B: Windows KMD fan init sequence ===\n");
+
+    // Baseline
+    pr_info!("--- Pre-init state ---\n");
+    unsafe { measure_both_fans(base, "pre-init") };
+
+    // Dump current register state
+    for (name, fan_base) in [("Fan1", FAN_1_BASE), ("Fan2", FAN_2_BASE)] {
+        let r04 = unsafe { mmio_read32(base, fan_base + 0x04) };
+        let r08 = unsafe { mmio_read32(base, fan_base + 0x08) };
+        let r0c = unsafe { mmio_read32(base, fan_base + 0x0C) };
+        let r18 = unsafe { mmio_read32(base, fan_base + 0x18) };
+        let r20 = unsafe { mmio_read32(base, fan_base + 0x20) };
+        pr_info!("  {} pre:  +04={:#010x} +08={:#010x} +0C={:#010x} +18={:#010x} +20={:#010x}\n",
+                 name, r04, r08, r0c, r18, r20);
+    }
+
+    // Windows KMD init writes (for both fans):
+    // 1. Write 0x80008000 to +0x18 (config register: bits 31+15 set)
+    // 2. Write 0x10 to +0x20 (interrupt/status acknowledge: bit 4)
+    pr_info!("--- Performing KMD init writes ---\n");
+    for (name, fan_base) in [("Fan1", FAN_1_BASE), ("Fan2", FAN_2_BASE)] {
+        unsafe { mmio_write32(base, fan_base + 0x18, 0x8000_8000) };
+        let rb18 = unsafe { mmio_read32(base, fan_base + 0x18) };
+        unsafe { mmio_write32(base, fan_base + 0x20, 0x10) };
+        let rb20 = unsafe { mmio_read32(base, fan_base + 0x20) };
+        pr_info!("  {} wrote +18=0x80008000 rb={:#010x}  +20=0x10 rb={:#010x}\n",
+                 name, rb18, rb20);
+    }
+
+    // Also write to the "unrelated" registers the KMD touches:
+    // 0x1984, 0x9424, 0xC068, 0xC064, 0xA178, 0xB00
+    // Read them first to see what's there
+    pr_info!("--- KMD init auxiliary registers (read-only check) ---\n");
+    let aux_regs: [(usize, &str); 6] = [
+        (0x1984, "0x1984"),
+        (0x9424, "0x9424"),
+        (0xC068, "0xC068"),
+        (0xC064, "0xC064"),
+        (0xA178, "0xA178"),
+        (0x0B00, "0x0B00"),
+    ];
+    for (offset, name) in aux_regs {
+        let val = unsafe { mmio_read32(base, offset) };
+        pr_info!("  {} = {:#010x}\n", name, val);
+    }
+
+    // Wait 5s for any init effects
+    pr_info!("--- Waiting 5s for init effects ---\n");
+    unsafe { bindings::msleep(5000) };
+
+    // Check post-init register state
+    for (name, fan_base) in [("Fan1", FAN_1_BASE), ("Fan2", FAN_2_BASE)] {
+        let r04 = unsafe { mmio_read32(base, fan_base + 0x04) };
+        let r08 = unsafe { mmio_read32(base, fan_base + 0x08) };
+        let r0c = unsafe { mmio_read32(base, fan_base + 0x0C) };
+        let r18 = unsafe { mmio_read32(base, fan_base + 0x18) };
+        let r20 = unsafe { mmio_read32(base, fan_base + 0x20) };
+        pr_info!("  {} post: +04={:#010x} +08={:#010x} +0C={:#010x} +18={:#010x} +20={:#010x}\n",
+                 name, r04, r08, r0c, r18, r20);
+    }
+
+    unsafe { measure_both_fans(base, "post-init") };
+
+    // NOW re-probe PCODE 0x7D — maybe the init writes "wake up" the fan service
+    pr_info!("--- Re-probe PCODE 0x7D after KMD init ---\n");
+    for subcmd in 0x00u8..=0x08 {
+        let (d0, d1, ok) = unsafe { pcode_send(base, FAN_SPEED_CONTROL, subcmd, 0, 0, 0) };
+        pr_info!("  FSC sub={:#04x} → d0={:#010x} d1={:#010x} ok={}\n",
+                 subcmd, d0, d1, ok);
+    }
+
+    // Try writing a duty cycle value AFTER init
+    // Maybe +0x18 config enables PWM control mode, and then +0x08 becomes a duty register
+    pr_info!("--- Post-init: Try Fan1 +08 as duty cycle ---\n");
     let orig_08 = unsafe { mmio_read32(base, FAN_1_BASE + 0x08) };
-    let orig_0c = unsafe { mmio_read32(base, FAN_1_BASE + 0x0C) };
-    pr_info!("  Fan1 +08 = {:#010x}  +0C = {:#010x}\n", orig_08, orig_0c);
+    pr_info!("  Fan1 +08 = {:#010x}\n", orig_08);
 
-    // =====================================================================
-    // Step 2: Write 0x00 to Fan1 +08, wait 10s, measure
-    //
-    // If +08 is duty, 0x00 should stop/slow the fan significantly.
-    // =====================================================================
+    // Write 0xFF (max duty)
+    unsafe { mmio_write32(base, FAN_1_BASE + 0x08, 0xFF) };
+    let rb = unsafe { mmio_read32(base, FAN_1_BASE + 0x08) };
+    pr_info!("  wrote 0xFF, readback = {:#010x}\n", rb);
 
-    pr_info!("--- Step 2: Fan1 +08 = 0x00 (10s wait) ---\n");
+    unsafe { bindings::msleep(10_000) };
+    unsafe { measure_both_fans(base, "+08=0xFF post-init @10s") };
+
+    // Write 0x00 (min duty)
     unsafe { mmio_write32(base, FAN_1_BASE + 0x08, 0x00) };
     let rb = unsafe { mmio_read32(base, FAN_1_BASE + 0x08) };
     pr_info!("  wrote 0x00, readback = {:#010x}\n", rb);
 
-    // Measure at 2s, 5s, 10s to see trend
-    unsafe { bindings::msleep(2000) };
-    unsafe { measure_both_fans(base, "+08=0x00 @2s") };
-
-    unsafe { bindings::msleep(3000) };
-    unsafe { measure_both_fans(base, "+08=0x00 @5s") };
-
-    unsafe { bindings::msleep(5000) };
-    unsafe { measure_both_fans(base, "+08=0x00 @10s") };
-
-    // =====================================================================
-    // Step 3: Write 0x40 to Fan1 +08 (~25%), wait 10s, measure
-    // =====================================================================
-
-    pr_info!("--- Step 3: Fan1 +08 = 0x40 (10s wait) ---\n");
-    unsafe { mmio_write32(base, FAN_1_BASE + 0x08, 0x40) };
-    let rb = unsafe { mmio_read32(base, FAN_1_BASE + 0x08) };
-    pr_info!("  wrote 0x40, readback = {:#010x}\n", rb);
-
     unsafe { bindings::msleep(10_000) };
-    unsafe { measure_both_fans(base, "+08=0x40 @10s") };
+    unsafe { measure_both_fans(base, "+08=0x00 post-init @10s") };
 
-    // =====================================================================
-    // Step 4: Restore Fan1 +08 to original, wait 10s, measure
-    // =====================================================================
-
-    pr_info!("--- Step 4: Restore Fan1 +08 = {:#010x} (10s wait) ---\n", orig_08);
+    // Restore
     unsafe { mmio_write32(base, FAN_1_BASE + 0x08, orig_08) };
 
-    unsafe { bindings::msleep(10_000) };
-    unsafe { measure_both_fans(base, "restored @10s") };
+    // Also try: the capability bits the KMD checks (0x1000000 for fan 0, 0x2000000 for fan 1)
+    // Maybe we need to set those somewhere to enable software control?
+    pr_info!("--- Check capability registers ---\n");
+    // Scan around PCU for capability-like registers
+    let cap_offsets: [usize; 8] = [
+        0x13_8100, 0x13_8104, 0x13_8108, 0x13_810C,
+        0x13_8110, 0x13_8114, 0x13_8118, 0x13_811C,
+    ];
+    for offset in cap_offsets {
+        let val = unsafe { mmio_read32(base, offset) };
+        if val != 0 {
+            pr_info!("  {:#08x} = {:#010x}\n", offset, val);
+        }
+    }
 
-    // =====================================================================
-    // Step 5: Try Fan1 +0C register (0x300C → 0x30FF, i.e. change low byte)
-    //
-    // +0C bits: [0x0000|0x30|0x0C]
-    // Maybe low byte (0x0C) is a mode/speed selector?
-    // =====================================================================
+    // Check for capability bits 0x1000000/0x2000000 specifically
+    for offset in (0x13_8100..=0x13_8200).step_by(4) {
+        let val = unsafe { mmio_read32(base, offset) };
+        if val & 0x0300_0000 != 0 {
+            pr_info!("  {:#08x} has cap bits: {:#010x}\n", offset, val);
+        }
+    }
 
-    pr_info!("--- Step 5: Fan1 +0C test ---\n");
-    pr_info!("  Fan1 +0C original = {:#010x}\n", orig_0c);
-
-    // Try setting low byte to 0xFF (max)
-    let new_0c = (orig_0c & 0xFFFFFF00) | 0xFF;
-    unsafe { mmio_write32(base, FAN_1_BASE + 0x0C, new_0c) };
-    let rb = unsafe { mmio_read32(base, FAN_1_BASE + 0x0C) };
-    pr_info!("  wrote {:#010x}, readback = {:#010x}\n", new_0c, rb);
-
-    unsafe { bindings::msleep(5000) };
-    unsafe { measure_both_fans(base, "+0C low=0xFF @5s") };
-
-    // Restore +0C
-    unsafe { mmio_write32(base, FAN_1_BASE + 0x0C, orig_0c) };
-    let rb = unsafe { mmio_read32(base, FAN_1_BASE + 0x0C) };
-    pr_info!("  restored +0C = {:#010x}\n", rb);
-
-    // =====================================================================
-    // Step 6: Try Fan1 +1C register (currently 0x10 = 16)
-    // =====================================================================
-
-    pr_info!("--- Step 6: Fan1 +1C test ---\n");
-    let orig_1c = unsafe { mmio_read32(base, FAN_1_BASE + 0x1C) };
-    pr_info!("  Fan1 +1C original = {:#010x}\n", orig_1c);
-
-    unsafe { mmio_write32(base, FAN_1_BASE + 0x1C, 0x80) };
-    let rb = unsafe { mmio_read32(base, FAN_1_BASE + 0x1C) };
-    pr_info!("  wrote 0x80, readback = {:#010x}\n", rb);
-
-    unsafe { bindings::msleep(5000) };
-    unsafe { measure_both_fans(base, "+1C=0x80 @5s") };
-
-    // Restore
-    unsafe { mmio_write32(base, FAN_1_BASE + 0x1C, orig_1c) };
-
-    // =====================================================================
-    // Step 7: Try writing to Fan2 +08 (currently 0x00)
-    //
-    // Fan2 +08 = 0 but Fan2 spins at ~1900 RPM.
-    // If we write 0xFF, does it change anything?
-    // =====================================================================
-
-    pr_info!("--- Step 7: Fan2 +08 test ---\n");
-    let f2_orig_08 = unsafe { mmio_read32(base, FAN_2_BASE + 0x08) };
-    pr_info!("  Fan2 +08 original = {:#010x}\n", f2_orig_08);
-
-    unsafe { mmio_write32(base, FAN_2_BASE + 0x08, 0xFF) };
-    let rb = unsafe { mmio_read32(base, FAN_2_BASE + 0x08) };
-    pr_info!("  wrote 0xFF, readback = {:#010x}\n", rb);
-
-    unsafe { bindings::msleep(5000) };
-    unsafe { measure_both_fans(base, "F2+08=0xFF @5s") };
-
-    // Restore
-    unsafe { mmio_write32(base, FAN_2_BASE + 0x08, f2_orig_08) };
-
-    // =====================================================================
-    // Step 8: Final state dump
-    // =====================================================================
-
-    pr_info!("--- Step 8: Final state ---\n");
-    unsafe { bindings::msleep(5000) };
-    unsafe { measure_both_fans(base, "final") };
-
-    let f1_08 = unsafe { mmio_read32(base, FAN_1_BASE + 0x08) };
-    let f1_0c = unsafe { mmio_read32(base, FAN_1_BASE + 0x0C) };
-    let f1_1c = unsafe { mmio_read32(base, FAN_1_BASE + 0x1C) };
-    let f2_08 = unsafe { mmio_read32(base, FAN_2_BASE + 0x08) };
-    pr_info!("  Fan1: +08={:#010x} +0C={:#010x} +1C={:#010x}\n", f1_08, f1_0c, f1_1c);
-    pr_info!("  Fan2: +08={:#010x}\n", f2_08);
-
-    pr_info!("=== Phase 7b end ===\n");
+    pr_info!("=== Experiment B end ===\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +332,7 @@ unsafe impl Sync for XePcode {}
 
 impl kernel::Module for XePcode {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        pr_info!("loading — Phase 7b extended fan register write test\n");
+        pr_info!("loading — Phase 8: long-shot experiments\n");
 
         let pdev = unsafe { bindings::pci_get_class(PCI_CLASS_VGA, core::ptr::null_mut()) };
 
@@ -290,7 +377,8 @@ impl kernel::Module for XePcode {
 
         pr_info!("MMIO mapped at {:p}\n", mmio_base);
 
-        unsafe { run_phase7b(mmio_base) };
+        unsafe { experiment_a(mmio_base) };
+        unsafe { experiment_b(mmio_base) };
 
         Ok(XePcode { mmio_base })
     }
