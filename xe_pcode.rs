@@ -118,40 +118,29 @@ impl kernel::Module for XePcode {
 
         unsafe { measure_fans(mmio_base, "baseline") };
 
-        // Test each subcmd ONE AT A TIME with DATA0=0, wait 5s, measure
-        for subcmd in 0u8..=8 {
-            let (d0, d1, s) = unsafe { pcode_send(mmio_base, 0x7D, subcmd, 0, 0, 0) };
-            pr_info!("sub={} d0in=0 → s={:#04x} d0={:#010x}\n", subcmd, s, d0);
-            unsafe { bindings::msleep(5000) };
-            let s1 = unsafe { mmio_read32(mmio_base, FAN_1_BASE) };
-            unsafe { bindings::msleep(1000) };
-            let s2 = unsafe { mmio_read32(mmio_base, FAN_1_BASE) };
-            let delta = s2.wrapping_sub(s1) as u64;
-            let rpm = if delta > 0 { delta * 60_000 / (2 * 1000) } else { 0 };
-            let temp = unsafe { mmio_read32(mmio_base, PKG_TEMP_DG2) };
-            pr_info!("  after sub={}: Fan1={} GPU={}C\n", subcmd, rpm, temp);
-        }
+        // Set fans to LOWEST (DATA0=1)
+        pr_info!("--- SET LOWEST: subcmd 0, DATA0=1 ---\n");
+        unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 1, 0) };
+        unsafe { bindings::msleep(10_000) };
+        unsafe { measure_fans(mmio_base, "LOWEST d0=1") };
 
-        // Now try to restart with 0xFFFF on subcmd 0 only
-        pr_info!("--- Restart: subcmd 0, DATA0=0xFFFF ---\n");
+        // Set fans to HIGHEST (DATA0=100)
+        pr_info!("--- SET HIGHEST: subcmd 0, DATA0=100 ---\n");
+        unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 100, 0) };
+        unsafe { bindings::msleep(10_000) };
+        unsafe { measure_fans(mmio_base, "HIGHEST d0=100") };
+
+        // Back to LOWEST
+        pr_info!("--- SET LOWEST AGAIN: subcmd 0, DATA0=1 ---\n");
+        unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 1, 0) };
+        unsafe { bindings::msleep(10_000) };
+        unsafe { measure_fans(mmio_base, "LOWEST d0=1 again") };
+
+        // Restore to default
+        pr_info!("--- RESTORE: subcmd 0, DATA0=0xFFFF ---\n");
         unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 0xFFFF, 0) };
-        unsafe { bindings::msleep(5000) };
-        unsafe { measure_fans(mmio_base, "after restart 0xFFFF") };
-
-        // Try different duty values on subcmd 0
-        let duties: [u32; 6] = [0, 25, 50, 75, 100, 0xFFFF];
-        for &duty in &duties {
-            pr_info!("--- subcmd 0, DATA0={} ---\n", duty);
-            unsafe { pcode_send(mmio_base, 0x7D, 0, 0, duty, 0) };
-            unsafe { bindings::msleep(5000) };
-            let s1 = unsafe { mmio_read32(mmio_base, FAN_1_BASE) };
-            unsafe { bindings::msleep(1000) };
-            let s2 = unsafe { mmio_read32(mmio_base, FAN_1_BASE) };
-            let delta = s2.wrapping_sub(s1) as u64;
-            let rpm = if delta > 0 { delta * 60_000 / (2 * 1000) } else { 0 };
-            let temp = unsafe { mmio_read32(mmio_base, PKG_TEMP_DG2) };
-            pr_info!("  d0={}: Fan1={} GPU={}C\n", duty, rpm, temp);
-        }
+        unsafe { bindings::msleep(10_000) };
+        unsafe { measure_fans(mmio_base, "RESTORED") };
 
         pr_info!("=== Phase 13 end ===\n");
 
