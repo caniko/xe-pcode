@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Phase 13: Isolate the exact PCODE 0x7D subcmd that stops/starts fans.
-//! Phase 12 showed fans going to 0 RPM during command sequences and
-//! restarting with DATA0=0xFFFF. Test each subcmd individually.
+//! Phase 14: Test param2 as speed carrier + active PCODE cmds with DATA0.
+//!
+//! PCODE command = 0x80000000 | (param2 << 16) | (subcmd << 8) | cmd
+//! param2 is 16 bits — we've mostly used 0. What if speed goes in param2?
+//!
+//! Also: cmds 0x08, 0x09 returned ERR=0x10 (needs DATA0) in Phase 11.
+//! Try them with fan-related DATA0 values.
 
 use kernel::bindings;
 use kernel::prelude::*;
@@ -23,7 +27,7 @@ module! {
     type: XePcode,
     name: "xe_pcode",
     authors: ["caniko"],
-    description: "Phase 13 — isolate fan stop/start command",
+    description: "Phase 14 — param2 as speed + active cmds with DATA0",
     license: "GPL",
 }
 
@@ -85,7 +89,7 @@ unsafe impl Sync for XePcode {}
 
 impl kernel::Module for XePcode {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        pr_info!("=== Phase 13: Isolate fan stop/start ===\n");
+        pr_info!("=== Phase 14 ===\n");
 
         let pdev = unsafe { bindings::pci_get_class(PCI_CLASS_VGA, core::ptr::null_mut()) };
         let mut dev = pdev;
@@ -98,7 +102,6 @@ impl kernel::Module for XePcode {
             dev = unsafe { bindings::pci_get_class(PCI_CLASS_VGA, dev) };
         }
         if found_dev.is_null() {
-            pr_err!("no Intel VGA device found\n");
             return Err(ENODEV);
         }
 
@@ -118,31 +121,98 @@ impl kernel::Module for XePcode {
 
         unsafe { measure_fans(mmio_base, "baseline") };
 
-        // Set fans to LOWEST (DATA0=1)
-        pr_info!("--- SET LOWEST: subcmd 0, DATA0=1 ---\n");
-        unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 1, 0) };
-        unsafe { bindings::msleep(10_000) };
-        unsafe { measure_fans(mmio_base, "LOWEST d0=1") };
+        // ---------------------------------------------------------------
+        // 14A: param2 as fan speed (cmd=0x7D, subcmd=0, DATA0=0)
+        // ---------------------------------------------------------------
+        pr_info!("=== 14A: param2 as speed ===\n");
 
-        // Set fans to HIGHEST (DATA0=100)
-        pr_info!("--- SET HIGHEST: subcmd 0, DATA0=100 ---\n");
-        unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 100, 0) };
+        // param2=1 (1% or lowest)
+        pr_info!("--- 0x7D sub=0 param2=1 ---\n");
+        let (d0, _, s) = unsafe { pcode_send(mmio_base, 0x7D, 0, 1, 0, 0) };
+        pr_info!("  s={:#04x} d0={:#010x}\n", s, d0);
         unsafe { bindings::msleep(10_000) };
-        unsafe { measure_fans(mmio_base, "HIGHEST d0=100") };
+        unsafe { measure_fans(mmio_base, "p2=1") };
 
-        // Back to LOWEST
-        pr_info!("--- SET LOWEST AGAIN: subcmd 0, DATA0=1 ---\n");
-        unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 1, 0) };
+        // param2=100 (100%)
+        pr_info!("--- 0x7D sub=0 param2=100 ---\n");
+        let (d0, _, s) = unsafe { pcode_send(mmio_base, 0x7D, 0, 100, 0, 0) };
+        pr_info!("  s={:#04x} d0={:#010x}\n", s, d0);
         unsafe { bindings::msleep(10_000) };
-        unsafe { measure_fans(mmio_base, "LOWEST d0=1 again") };
+        unsafe { measure_fans(mmio_base, "p2=100") };
 
-        // Restore to default
-        pr_info!("--- RESTORE: subcmd 0, DATA0=0xFFFF ---\n");
-        unsafe { pcode_send(mmio_base, 0x7D, 0, 0, 0xFFFF, 0) };
+        // param2=1 again
+        pr_info!("--- 0x7D sub=0 param2=1 again ---\n");
+        unsafe { pcode_send(mmio_base, 0x7D, 0, 1, 0, 0) };
         unsafe { bindings::msleep(10_000) };
-        unsafe { measure_fans(mmio_base, "RESTORED") };
+        unsafe { measure_fans(mmio_base, "p2=1 again") };
 
-        pr_info!("=== Phase 13 end ===\n");
+        // ---------------------------------------------------------------
+        // 14B: param2 as speed with different subcmds
+        // ---------------------------------------------------------------
+        pr_info!("=== 14B: param2=100 with subcmds 0-8 ===\n");
+        for subcmd in 0u8..=8 {
+            let (d0, _, s) = unsafe { pcode_send(mmio_base, 0x7D, subcmd, 100, 0, 0) };
+            pr_info!("  sub={} p2=100: s={:#04x} d0={:#010x}\n", subcmd, s, d0);
+        }
+        unsafe { bindings::msleep(10_000) };
+        unsafe { measure_fans(mmio_base, "after p2=100 all subs") };
+
+        // ---------------------------------------------------------------
+        // 14C: Active PCODE cmds with non-zero DATA0
+        // 0x08, 0x09 returned ERR=0x10 (ILLEGAL_DATA) with DATA0=0
+        // Maybe they want specific input to function
+        // ---------------------------------------------------------------
+        pr_info!("=== 14C: cmds 0x08/0x09 with DATA0 ===\n");
+
+        // cmd 0x08 with various DATA0
+        let test_data: [u32; 5] = [1, 50, 100, 0x7D, 0xFFFF];
+        for &d in &test_data {
+            let (d0, d1, s) = unsafe { pcode_send(mmio_base, 0x08, 0, 0, d, 0) };
+            pr_info!("  0x08 d0in={}: s={:#04x} d0={:#010x} d1={:#010x}\n", d, s, d0, d1);
+        }
+
+        // cmd 0x09 with various DATA0
+        for &d in &test_data {
+            let (d0, d1, s) = unsafe { pcode_send(mmio_base, 0x09, 0, 0, d, 0) };
+            pr_info!("  0x09 d0in={}: s={:#04x} d0={:#010x} d1={:#010x}\n", d, s, d0, d1);
+        }
+
+        // ---------------------------------------------------------------
+        // 14D: Scan ALL 256 PCODE commands with DATA0=100
+        // We only scanned with DATA0=0 before. Some commands might
+        // only activate when DATA0 is non-zero.
+        // ---------------------------------------------------------------
+        pr_info!("=== 14D: Full PCODE scan with DATA0=100 ===\n");
+        unsafe { measure_fans(mmio_base, "14D-before") };
+
+        for cmd in 0x00u16..=0xFF {
+            // Skip 0x7D (already tested extensively)
+            if cmd == 0x7D { continue; }
+            let (d0, d1, s) = unsafe { pcode_send(mmio_base, cmd as u8, 0, 0, 100, 0) };
+            if s == 0xFF {
+                // timeout — skip
+            } else if s != 0 {
+                // Only log if different from DATA0=0 scan (most will be same errors)
+                // Log all errors for commands that were ok+zeros before
+                if cmd == 0x03 || cmd == 0x06 || cmd == 0x07 || cmd == 0x0C
+                    || cmd == 0x0F || cmd == 0x1A || cmd == 0x1C || cmd == 0x1F
+                    || cmd == 0x23 || cmd == 0x24 || cmd == 0x6F || cmd == 0x70
+                    || cmd == 0x73 || cmd == 0x76 || cmd == 0x7E {
+                    pr_info!("  cmd={:#04x} d0in=100 ERR={:#04x}\n", cmd, s);
+                }
+            } else if d0 != 0 || d1 != 0 {
+                pr_info!("  cmd={:#04x} d0in=100 → d0={:#010x} d1={:#010x} ***\n", cmd, d0, d1);
+            } else {
+                // ok+zeros with DATA0=100 — was it also ok+zeros with DATA0=0?
+                // Only log if it was NOT ok+zeros before (i.e., it returned data or error)
+                if cmd == 0x08 || cmd == 0x09 || cmd == 0x0D {
+                    pr_info!("  cmd={:#04x} d0in=100 → ok+zeros (was ERR before!)\n", cmd);
+                }
+            }
+        }
+
+        unsafe { measure_fans(mmio_base, "14D-after") };
+        pr_info!("=== Phase 14 end ===\n");
 
         Ok(XePcode { mmio_base })
     }
@@ -150,10 +220,7 @@ impl kernel::Module for XePcode {
 
 impl Drop for XePcode {
     fn drop(&mut self) {
-        // Always restore fans before unloading
         if !self.mmio_base.is_null() {
-            pr_info!("restoring fans with 0xFFFF...\n");
-            unsafe { pcode_send(self.mmio_base, 0x7D, 0, 0, 0xFFFF, 0) };
             unsafe { bindings::iounmap(self.mmio_base) };
         }
         pr_info!("unloaded\n");
