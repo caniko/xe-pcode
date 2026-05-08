@@ -1,4 +1,8 @@
-{config, inputs, ...}: let
+{
+  config,
+  inputs,
+  ...
+}: let
   xePcode = inputs.RustKernelix.lib.buildRustKernelModule {
     kernel = config.boot.kernelPackages.kernel;
     src = ./.;
