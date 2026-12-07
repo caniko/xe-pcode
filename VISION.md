@@ -8,10 +8,11 @@ kernel and driver developers continuing the investigation and deciding where fan
 control belongs.
 
 Today, the tracked `xe_pcode.rs` is still the Phase 15 write-on-load probe
-(mapping BAR0 and writing fan registers during init), and both `flake.nix` and
-`module.nix` still configure `boot.kernelModules = ["xe_pcode"]`. The sections
-below describe the intended target design and distinguish tracked files from
-planned files not yet landed on `trunk`.
+(mapping BAR0 of the first Intel VGA device it finds and writing fan registers
+during init), and both `flake.nix` and `module.nix` still configure
+`boot.kernelModules = ["xe_pcode"]`. The sections below describe the intended
+target design and distinguish tracked files from planned files not yet landed
+on `trunk`.
 
 ## Problem
 
